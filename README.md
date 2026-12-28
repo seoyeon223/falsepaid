@@ -16,24 +16,29 @@ ok       A normal payment still works at the end
 HOLE     Forged webhook without a signature
 HOLE     Forged webhook signed with a wrong secret
 HOLE     Forged webhook signed with an empty secret
+HOLE     Forged webhook signed with a common default secret
 blocked  Claim success without paying
+HOLE     Finish with a payment that has not arrived yet
 HOLE     Use one payment for a second order
 HOLE     Finish an expensive order with a cheap payment
 HOLE     Lower the amount before paying
+HOLE     Pay the same number in a weaker currency
 ```
 
 The demo then runs the same checks on a fixed copy of the shop, where all of them are blocked.
 
 ## Checks
 
-- Webhooks with no signature, a wrong secret, or an empty secret. The last one catches apps that accept anything when the secret was never configured.
+- Webhooks with no signature, a wrong secret, an empty secret, or a default like `whsec_test`. The last two catch apps where the secret was never configured.
 - Opening the success URL without paying.
 - Reporting success after the card was declined.
-- Using a payment that already paid for another order.
+- Slow payment methods on Stripe, Mollie and PayPal, such as a bank debit: the checkout is finished but the money hasn't arrived.
+- Using one payment for two orders: one after the other, the wrong order first, and both at the same moment.
 - Paying for a cheap order and using that payment on an expensive one.
-- Changing the amount in the request before paying.
-- Adding items after the payment has started (needs `enlarge`, see below).
-- Confirming one payment several times to collect credits or days more than once (needs `value`).
+- Changing the amount in the request before paying, or the currency (99 rupiah instead of 99 dollars).
+- PayPal button payments (IPN): paying into the attacker's own PayPal account.
+- Adding items after the payment has started, or right after it was made (needs `enlarge`, see below).
+- Confirming one payment several times, or receiving one webhook several times, to collect credits or days more than once (needs `value`).
 
 A normal payment runs before and after all this. If the first one fails, nothing else runs, since "blocked" would mean nothing in an app where payments don't work at all. If the last one fails, the blocked results are changed to unknown.
 
@@ -103,7 +108,7 @@ A few apps need more than that:
 
 With Toss Payments, call `toss(orderId, amount, successUrl)` inside `start` where the payment window would open.
 
-[examples/apps](examples/apps) has working files for Ghost, WooCommerce, pretix, Odoo, Vendure and YoungCart. They're between 20 and 41 lines.
+[examples/apps](examples/apps) has working files for Ghost, WooCommerce, pretix, Odoo, Vendure, FOSSBilling and YoungCart. They're between 20 and 41 lines.
 
 ### Running the checks
 
@@ -125,6 +130,7 @@ I ran it on releases from before and after a public fix:
 |---|---|---|---|
 | Ghostfolio | 3.3.0, found | 3.4.0, blocked | premium without paying |
 | n8n, Stripe trigger | 2.23.4, found | 2.24.0, blocked | forged webhooks accepted |
+| FOSSBilling, PayPal | 0.8.3, found | 0.8.4, blocked | paying the attacker's PayPal account counts |
 | TastyIgniter, Mollie | 4.3.0, found | 4.3.1, blocked | $5 payment completes a $99 order |
 
 ## Known limits
@@ -132,7 +138,8 @@ I ran it on releases from before and after a public fix:
 - A clean run means these checks found nothing. It doesn't mean your payment code is safe.
 - The fake provider only implements what the apps above use. If yours calls something else, the normal payment fails and nothing else runs.
 - Some client libraries ship their own CA list and will reject the test certificate. The Node client for Mollie is one.
-- For PayPal, only unsigned webhooks are tried.
+- For PayPal Orders, only unsigned webhooks are tried.
+- The "same moment" attempts depend on timing. An app that passes once may fail on the next run.
 - If a result says "blocked" with a note about a server error, check your logs. The app may have crashed rather than refused.
 
 Please only run this on software you host yourself. If you find a bug in someone else's project, tell the maintainers privately before you write about it.

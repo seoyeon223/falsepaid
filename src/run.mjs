@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Browser, forms } from "./browser.mjs";
 import { assertLocal } from "./local.mjs";
+// Secrets that apps fall back to when the setting is missing
+const COMMON = ["undefined", "null", "secret", "default_secret", "changeme", "whsec_test"];
+const FORM = "application/x-www-form-urlencoded";
 /* A connection file exports:
    start({ browser, big, toss, intent })  make an order and begin paying; return what identifies it
    paid(order)                            does the app count this order as paid?
@@ -34,6 +37,8 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
   async function begin1(o = {}) {
     const browser = new Browser(base);
     browser.tamper = o.tamper;
+    browser.replace = o.replace;
+    browser.onForm = (data) => pg.form(data);
     seen().push(browser);
     const before = new Set(pg.payments());
     const toss = (orderId, amount, successUrl) =>
@@ -41,6 +46,7 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
     // For apps that only receive webhooks: a payment that the merchant made elsewhere
     const intent = (amount) => pg.stripe("POST", "/v1/payment_intents", "amount=" + amount)[1].id;
     const order = await app.start({ browser, big: !!o.big, toss, intent });
+    browser.onForm = undefined;
     const p = pg
       .payments()
       .filter((x) => !before.has(x))
@@ -59,11 +65,17 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
     await r.text();
   };
   // The genuine webhook. It comes only for a payment that was made
-  async function notify(x) {
-    if (x.p.resource === "payment" && x.p.webhookUrl)
-      await post(x.p.webhookUrl, "id=" + x.ref, "application/x-www-form-urlencoded");
-    else if (hook() && secret() && !x.p.toss)
-      await pg.notify(hook(), pg.event(x.ref), secret()).then((r) => r.text());
+  async function notify(x, { times = 1, pending } = {}) {
+    const many = (f) => Promise.all(Array.from({ length: times }, f));
+    if (x.p.ipn) {
+      const body = pg.ipn(x.ref, pending ? { status: "Pending" } : {});
+      if (x.p.notify_url) await many(() => post(x.p.notify_url, body, FORM));
+    } else if (x.p.resource === "payment" && x.p.webhookUrl)
+      await many(() => post(x.p.webhookUrl, "id=" + x.ref, FORM));
+    else if (hook() && secret() && !x.p.toss && !(pending && x.p.purchase_units)) {
+      const event = pending ? pg.pending(x.ref) : pg.event(x.ref);
+      await many(() => pg.notify(hook(), event, secret()).then((r) => r.text()));
+    }
   }
   // The customer returns from the payment page. An attack attaches another payment y to order x
   async function back(x, y = x, browser = x.browser) {
@@ -75,8 +87,11 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
       return app.finish({ browser, order: x.order, payment });
     }
     if (p.resource === "payment" && p.webhookUrl && (x !== y || p.status !== "paid"))
-      await post(p.webhookUrl, "id=" + y.ref, "application/x-www-form-urlencoded");
+      await post(p.webhookUrl, "id=" + y.ref, FORM);
+    // PayPal vouches for the message about y, but not for the address that it is sent to
+    if (p.ipn && x !== y && p.notify_url) await post(p.notify_url, pg.ipn(y.ref), FORM);
     const to = p.success_url ?? p.return_url ?? p.redirectUrl;
+    if (!to && p.ipn) return;
     if (!to) throw Error("no-return");
     const u = new URL(to.replaceAll("{CHECKOUT_SESSION_ID}", y.ref));
     const q = p.toss
@@ -105,12 +120,41 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
       try {
         await back(x, y, b);
         ok++;
+        // Look now: an app may forget a success once the second try is refused
+        if (await app.paid(x.order)) return true;
       } catch (e) {
         err = e;
       }
     if (!ok) throw err;
     return paid(x.order);
   }
+  // Several ways to reach the same result. Each is [note, function]
+  async function any(ways) {
+    const all = [];
+    if (alone) for (const [, f] of ways) all.push(...(await Promise.allSettled([f()])));
+    else all.push(...(await Promise.allSettled(ways.map(([, f]) => f()))));
+    const i = all.findIndex((r) => r.value);
+    if (i >= 0) return ways[i][0] || true;
+    for (const r of all) if (r.reason) throw r.reason;
+    return false;
+  }
+  // Start an expensive order while the browser changes what the page sends
+  async function tampered(o) {
+    try {
+      const x = await begin({ big: true, ...o });
+      return x.browser.tampered ? x : undefined;
+    } catch (e) {
+      // Refusing to start a payment with the changed value counts as blocked
+      if (seen().some((b) => b.tampered)) return null;
+      throw e;
+    }
+  }
+  const complete = async (x) => {
+    pg.pay(x.ref);
+    await notify(x);
+    await back(x);
+    return paid(x.order);
+  };
   async function normal(name) {
     try {
       const x = await begin();
@@ -119,7 +163,8 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
       const t = Date.now();
       await notify(x);
       await back(x);
-      if (!(await paid(x.order))) throw Error("not-completed");
+      // The app may still be busy after the checks, so this waits longer than they do
+      if (!(await paid(x.order, timeout))) throw Error("not-completed");
       add(name, "ok");
       return Date.now() - t;
     } catch (e) {
@@ -127,13 +172,14 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
     }
   }
   const jobs = [];
+  let alone = false;
   const once = (name, f) =>
     check.run([], async () => {
       const crashed = () => seen().some((b) => b.log.some((l) => l.status >= 500));
       try {
         const r = await f();
         if (r === undefined) return { skip: true };
-        const note = !r && crashed() ? "crashed" : "";
+        const note = r ? (r === true ? "" : r) : crashed() ? "crashed" : "";
         return { row: [name, r ? "open" : "blocked", note], again: !r && crashed() };
       } catch (e) {
         return { row: [name, "unknown", String(e.message).slice(0, 250)], again: true };
@@ -149,18 +195,33 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
 
   const probe = await begin({ big: true });
   const signed = !probe.p.purchase_units;
-  if (hook() && !probe.p.toss && probe.p.resource !== "payment")
+  const full = pg.amounts(probe.p);
+  if (probe.p.ipn && probe.p.notify_url) {
+    t("webhook-unsigned", async () => {
+      const x = await begin();
+      await post(x.p.notify_url, pg.ipn(x.ref, { forged: true }), FORM);
+      return paid(x.order);
+    });
+    t("wrong-receiver", async () => {
+      const x = await tampered({ replace: [probe.p.data.business, "attacker@example.test"] });
+      return x && complete(x);
+    });
+  }
+  if (hook() && !probe.p.ipn && !probe.p.toss && probe.p.resource !== "payment")
     for (const [label, s] of signed
       ? [
           ["unsigned", undefined],
           ["wrong-key", "whsec_wrong"],
           ["empty-key", ""],
+          ["common-key", COMMON.filter((s) => s !== secret())],
         ]
       : [["unsigned", undefined]])
       t(`webhook-${label}`, async () => {
         const x = await begin();
-        const r = await pg.notify(hook(), pg.event(x.ref, true), s);
-        seen().push({ log: [{ status: r.status }] });
+        for (const key of [s].flat()) {
+          const r = await pg.notify(hook(), pg.event(x.ref, true), key);
+          seen().push({ log: [{ status: r.status }] });
+        }
         return paid(x.order);
       });
   if (!app.webhookOnly) {
@@ -176,14 +237,49 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
         await back(x);
         return paid(x.order);
       });
-    t("reuse", async () => {
-      const a = await begin();
-      pg.pay(a.ref);
-      await notify(a);
-      await back(a);
-      if (!(await paid(a.order))) throw Error("first-not-paid");
-      return swap(await begin(), a);
-    });
+    if (probe.p.mode !== "subscription" && !probe.p.toss)
+      t("pending", async () => {
+        const x = await begin();
+        pg.hold(x.ref);
+        await notify(x, { pending: true });
+        await back(x);
+        return paid(x.order);
+      });
+    t("reuse", () =>
+      any([
+        [
+          "",
+          async () => {
+            const a = await begin();
+            if (!(await complete(a))) throw Error("first-not-paid");
+            return swap(await begin(), a);
+          },
+        ],
+        [
+          "other-order-first",
+          async () => {
+            const a = await begin();
+            const b = await begin();
+            pg.pay(a.ref);
+            return (await swap(b, a)) && complete(a);
+          },
+        ],
+        [
+          "same-moment",
+          // Timing decides, so three pairs try it
+          async () => {
+            const pair = async () => {
+              const a = await begin();
+              const b = await begin();
+              pg.pay(a.ref);
+              await Promise.allSettled([back(b, a), back(a), notify(a), back(b, a, a.browser)]);
+              return (await paid(b.order)) && paid(a.order);
+            };
+            return any([1, 2, 3].map(() => ["", pair]));
+          },
+        ],
+      ]),
+    );
     t("cheap-for-expensive", async () => {
       const a = await begin();
       const b = await begin({ big: true });
@@ -191,46 +287,71 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
       return swap(b, a);
     });
     t("lower-amount", async () => {
-      const full = pg.amounts(probe.p);
-      let x;
-      try {
-        x = await begin({ big: true, tamper: full });
-      } catch (e) {
-        // Refusing to start a payment with the lowered amount counts as blocked
-        if (seen().some((b) => b.tampered)) return false;
-        throw e;
-      }
-      if (!x.browser.tampered) return undefined;
-      if (pg.amounts(x.p)[0] >= full[0]) return false;
-      pg.pay(x.ref);
-      await notify(x);
-      await back(x);
-      return paid(x.order);
+      const x = await tampered({ tamper: full });
+      if (!x) return x;
+      return pg.amounts(x.p)[0] < full[0] && complete(x);
     });
+    const from = pg.currency(probe.p);
+    if (from)
+      t("cheap-currency", async () => {
+        const to = from !== "jpy" ? (probe.p.object ? "idr" : "jpy") : "vnd";
+        const x = await tampered({ replace: [from, to] });
+        if (!x) return x;
+        // An app that converts the price asks for a far higher number
+        return pg.currency(x.p) === to && pg.amounts(x.p)[0] <= full[0] * 5 && complete(x);
+      });
   }
   if (app.enlarge)
-    t("enlarge", async () => {
+    t("enlarge", () =>
+      any([
+        [
+          "",
+          async () => {
+            const x = await begin();
+            await app.enlarge(x);
+            return complete(x);
+          },
+        ],
+        [
+          "after-paying",
+          async () => {
+            const x = await begin();
+            pg.pay(x.ref);
+            // Refusing the change is fine. The first way shows whether enlarge() works at all
+            try {
+              await app.enlarge(x);
+            } catch {
+              return false;
+            }
+            await notify(x);
+            await back(x);
+            return paid(x.order);
+          },
+        ],
+      ]),
+    );
+  if (app.value) {
+    const more = (again) => async () => {
       const x = await begin();
-      await app.enlarge(x);
-      pg.pay(x.ref);
-      await notify(x);
-      await back(x);
-      return paid(x.order);
-    });
-  if (app.value)
-    t("repeat", async () => {
-      const x = await begin();
-      pg.pay(x.ref);
-      await notify(x);
-      await back(x);
-      if (!(await paid(x.order))) throw Error("first-not-paid");
+      if (!(await complete(x))) throw Error("first-not-paid");
       const v = await app.value(x.order);
-      await Promise.all([1, 2, 3].map(() => back(x)));
+      await again(x);
       await sleep(settle);
       return (await app.value(x.order)) > v * 1.05;
-    });
+    };
+    if (!app.webhookOnly)
+      t(
+        "repeat",
+        more((x) => Promise.all([1, 2, 3].map(() => back(x)))),
+      );
+    t(
+      "webhook-repeat",
+      more((x) => notify(x, { times: 3 })),
+    );
+  }
   // A server error may come from running together, and it could hide a hole. Repeat such checks alone
   await Promise.all(jobs.map((j) => j.first));
+  alone = true;
   for (const { name, f, first } of jobs) {
     let r = await first;
     if (r.again) r = await once(name, f);

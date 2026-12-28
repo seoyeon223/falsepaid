@@ -6,7 +6,9 @@ import { HOSTS } from "./provider.mjs";
 
 export function certs(dir) {
   const f = (n) => path.join(dir, n);
-  if (!fs.existsSync(f("server.pem"))) {
+  const hosts = HOSTS.join("\n");
+  const old = fs.existsSync(f("hosts")) ? fs.readFileSync(f("hosts"), "utf8") : "";
+  if (!fs.existsSync(f("server.pem")) || old !== hosts) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const run = (...a) => execFileSync("openssl", a, { stdio: "pipe" });
     const key = ["-newkey", "rsa:2048", "-nodes"];
@@ -76,6 +78,7 @@ export function certs(dir) {
       (s ? fs.readFileSync(s, "utf8") + "\n" : "") + fs.readFileSync(f("ca.pem"), "utf8"),
     );
     fs.writeFileSync(f(".gitignore"), "*\n");
+    fs.writeFileSync(f("hosts"), hosts);
   }
   return {
     key: fs.readFileSync(f("server.key")),

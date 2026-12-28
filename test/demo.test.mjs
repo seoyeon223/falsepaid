@@ -24,10 +24,13 @@ test("finds the holes of the careless shop", async () => {
     "webhook-unsigned": "open",
     "webhook-wrong-key": "open",
     "webhook-empty-key": "open",
+    "webhook-common-key": "open",
+    pending: "open",
     unpaid: "blocked",
     reuse: "open",
     "cheap-for-expensive": "open",
     "lower-amount": "open",
+    "cheap-currency": "open",
     "normal-again": "ok",
   });
 });
@@ -37,7 +40,7 @@ test("reports no hole in the careful shop", async () => {
   assert.equal(r.normal, "ok");
   assert.equal(r["normal-again"], "ok");
   const rest = Object.entries(r).filter(([id]) => !id.startsWith("normal"));
-  assert.equal(rest.length, 7);
+  assert.equal(rest.length, 10);
   for (const [id, x] of rest) assert.equal(x, "blocked", id);
 });
 

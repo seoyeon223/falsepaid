@@ -8,6 +8,8 @@ const unesc = (s) =>
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&amp;/g, "&");
+// Keeps quotes readable when HTML sits in a JSON string
+const unquote = (s) => s.replaceAll('"', "'");
 const attr = (tag, n) => {
   const m = tag.match(new RegExp(`\\s${n}\\s*=\\s*("([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
   return m ? unesc(m[2] ?? m[3] ?? m[4]) : undefined;
@@ -50,15 +52,20 @@ export class Browser {
     this.cookies = {};
     this.log = [];
   }
-  // Lower every value that equals the amount to pay. Only the price check turns this on
+  // Change what the page sends: lower the amount to pay, or replace one value (replace: [from, to]).
+  // Only the checks that need it turn this on
   lower(body) {
-    if (!this.tamper) return body;
+    if (!this.tamper && !this.replace) return body;
     const f = (v) => {
       if (v && typeof v === "object")
         return Array.isArray(v)
           ? v.map(f)
           : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, f(x)]));
-      if (v === "" || typeof v === "boolean" || !this.tamper.includes(Number(v))) return v;
+      if (this.replace && String(v).toLowerCase() === this.replace[0].toLowerCase()) {
+        this.tampered = true;
+        return v === v.toUpperCase() ? this.replace[1].toUpperCase() : this.replace[1];
+      }
+      if (v === "" || typeof v === "boolean" || !this.tamper?.includes(Number(v))) return v;
       this.tampered = true;
       const x = Math.max(1, Math.round(Number(v) * 5) / 100);
       return typeof v === "string" ? String(x) : x;
@@ -102,6 +109,7 @@ export class Browser {
     this.log.push({ method, url: u.href, status: r.status });
     if (process.env.FALSEPAID_DEBUG) console.log("   ", method, u.href.slice(0, 140), r.status);
     const to = r.headers.get("location");
+    if (this.onForm && /cgi-bin\/webscr/.test(text + to)) this.paypal(text, to);
     // Do not follow redirects that leave the app, such as to the payment page
     if (to && r.status < 400 && hops < 8 && !json) {
       const next = new URL(to, u);
@@ -112,6 +120,18 @@ export class Browser {
     }
     if (!json) this.url = u.href;
     return { status: r.status, text, url: u.href, location: to };
+  }
+  // A form or a link that would take the customer to PayPal, also inside a JSON answer
+  paypal(text, to) {
+    let html = text;
+    try {
+      html = JSON.stringify(JSON.parse(text), (k, v) => (typeof v === "string" ? unquote(v) : v));
+      html = html.replace(/\\n/g, " ");
+    } catch {}
+    const webscr = (url) => /cgi-bin\/webscr/.test(url ?? "");
+    for (const f of forms(html)) if (webscr(f.action)) this.onForm(this.lower(f.data));
+    if (webscr(to))
+      this.onForm(this.lower(Object.fromEntries(new URL(to, this.base).searchParams)));
   }
   get(url) {
     return this.send("GET", url);

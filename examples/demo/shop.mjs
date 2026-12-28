@@ -18,14 +18,15 @@ export async function shop({ careful, provider, port = 0, secret = "whsec_demo" 
   async function buy(form) {
     const id = crypto.randomUUID();
     const price = PRICES[form.get("item")];
-    // Careless: the browser decides how much to pay
+    // Careless: the browser decides how much to pay, and in which currency
     const amount = careful ? price : Number(form.get("amount") ?? price);
+    const currency = careful ? "usd" : (form.get("currency") ?? "usd");
     const session = await stripe("POST", "checkout/sessions", {
       mode: "payment",
       success_url: `${url}/thanks?order=${id}&session_id={CHECKOUT_SESSION_ID}`,
       client_reference_id: id,
       "line_items[0][quantity]": 1,
-      "line_items[0][price_data][currency]": "usd",
+      "line_items[0][price_data][currency]": currency,
       "line_items[0][price_data][unit_amount]": amount,
       "line_items[0][price_data][product_data][name]": form.get("item"),
     });
@@ -37,7 +38,10 @@ export async function shop({ careful, provider, port = 0, secret = "whsec_demo" 
     const order = orders.get(query.get("order"));
     const session = await stripe("GET", "checkout/sessions/" + query.get("session_id"));
     // Careless: any paid session is fine, also one that belongs to another order
-    const mine = session.id === order.session && session.amount_total === order.price;
+    const mine =
+      session.id === order.session &&
+      session.amount_total === order.price &&
+      session.currency === "usd";
     if (session.payment_status === "paid" && (mine || !careful)) order.paid = true;
     return { paid: order.paid };
   }
@@ -48,8 +52,9 @@ export async function shop({ careful, provider, port = 0, secret = "whsec_demo" 
     // Careless: anybody can send this
     if (careful && !signed(raw, signature, secret)) return null;
     const order = orders.get(session.client_reference_id);
-    if (event.type === "checkout.session.completed" && session.payment_status === "paid")
-      order.paid = true;
+    // Careless: a completed checkout can still wait for a bank debit
+    const arrived = session.payment_status === "paid" || !careful;
+    if (event.type === "checkout.session.completed" && arrived) order.paid = true;
     return {};
   }
 

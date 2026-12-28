@@ -27,17 +27,30 @@ export const HOSTS = [
   "api.sandbox.paypal.com",
   "api-m.sandbox.paypal.com",
   "ipnpb.paypal.com",
+  "ipnpb.sandbox.paypal.com",
+  "www.paypal.com",
+  "www.sandbox.paypal.com",
   "api.tosspayments.com",
 ];
 // Without the real host name (plain HTTP with a changed base URL), the path tells the provider
 const guess = (path) =>
   /^\/v1\/oauth2|^\/v2\/checkout/.test(path)
     ? "api.paypal.com"
-    : /^\/v2\//.test(path)
-      ? "api.mollie.com"
-      : /^\/v1\/payments/.test(path)
-        ? "api.tosspayments.com"
-        : "api.stripe.com";
+    : path === "/cgi-bin/webscr"
+      ? "www.paypal.com"
+      : /^\/v2\//.test(path)
+        ? "api.mollie.com"
+        : /^\/v1\/payments/.test(path)
+          ? "api.tosspayments.com"
+          : "api.stripe.com";
+
+// PayPal compares the fields, not their order
+const same = (body) => {
+  const p = new URLSearchParams(body);
+  p.delete("cmd");
+  p.sort();
+  return p.toString();
+};
 
 export class FakeProvider {
   constructor({ state } = {}) {
@@ -46,6 +59,7 @@ export class FakeProvider {
     this.db = new Map();
     this.prices = {};
     this.hooks = [];
+    this.issued = new Set();
     this.log = [];
     if (state && fs.existsSync(state)) {
       const x = JSON.parse(fs.readFileSync(state));
@@ -74,8 +88,9 @@ export class FakeProvider {
         o = [500, { error: { message: e.message } }];
       }
       this.log.push(`${q.headers.host} ${q.method} ${q.url} ${o[0]}`);
-      r.writeHead(o[0], { "content-type": "application/json" });
-      r.end(o[1] === null ? "" : JSON.stringify(o[1]));
+      const plain = typeof o[1] === "string";
+      r.writeHead(o[0], { "content-type": plain ? "text/plain" : "application/json" });
+      r.end(plain ? o[1] : o[1] === null ? "" : JSON.stringify(o[1]));
     });
   }
   // tls: { key, cert } serves HTTPS, otherwise plain HTTP
@@ -101,7 +116,9 @@ export class FakeProvider {
           ? this.toss(m, p, d)
           : /^api(-m)?(\.sandbox)?\.paypal\.com$/.test(h)
             ? this.paypal(m, p, d)
-            : [404, {}];
+            : /paypal\.com$/.test(h) && p === "/cgi-bin/webscr"
+              ? [200, this.issued.has(same(d)) ? "VERIFIED" : "INVALID"]
+              : [404, {}];
   }
   stripe(m, p, d, hd = {}) {
     if (/sk_live/.test(hd.authorization)) this.live = true;
@@ -173,7 +190,8 @@ export class FakeProvider {
             mode: b.mode ?? (b.subscription_data ? "subscription" : "payment"),
             amount_total: amt,
             amount_subtotal: amt,
-            currency: "usd",
+            currency:
+              (li[0]?.price_data ?? this.db.get(li[0]?.price ?? li[0]?.plan))?.currency ?? "usd",
             client_reference_id: b.client_reference_id ?? null,
             metadata: b.metadata || {},
             payment_status: "unpaid",
@@ -384,7 +402,8 @@ export class FakeProvider {
           captures: [
             {
               id: crypto.randomBytes(9).toString("hex").slice(0, 17).toUpperCase(),
-              status: "COMPLETED",
+              // The order says COMPLETED even while an eCheck is on its way
+              status: o.held ? "PENDING" : "COMPLETED",
               amount: u.amount,
               final_capture: true,
               custom_id: u.custom_id,
@@ -460,6 +479,61 @@ export class FakeProvider {
       last_payment_error: { type: "card_error", code: "card_declined", message: "declined" },
     });
     return (o.latest_charge = this.charge(o, "failed"));
+  }
+  // The customer chose a slow method, such as a bank debit. Nothing has been received yet
+  hold(id) {
+    const o = this.db.get(id);
+    o.held = true;
+    if (o.object === "payment_intent") o.status = "processing";
+    else if (o.object === "checkout.session") o.status = "complete";
+    else if (o.purchase_units) o.status = "APPROVED";
+    else o.status = "pending";
+  }
+  // PayPal Payments Standard: no API call, only a form in the page that leads to PayPal
+  form(data) {
+    const n = (k) => Number(data[k]) || 0;
+    let sum = n("amount") * (n("quantity") || 1) + n("shipping") + n("tax") + n("handling");
+    for (let i = 1; data["amount_" + i]; i++)
+      sum += n("amount_" + i) * (n("quantity_" + i) || 1) + n("shipping_" + i) + n("tax_" + i);
+    sum += n("tax_cart") + n("handling_cart") - n("discount_amount") - n("discount_amount_cart");
+    const o = {
+      ipn: true,
+      id: crypto.randomBytes(9).toString("hex").slice(0, 17).toUpperCase(),
+      data,
+      amount: { value: sum.toFixed(2), currency_code: data.currency_code ?? "USD" },
+      status: "created",
+      notify_url: data.notify_url,
+      return_url: data.return,
+    };
+    this.db.set(o.id, o);
+  }
+  // The message that PayPal sends about such a payment. PayPal confirms it when the app asks
+  ipn(id, { status = "Completed", forged } = {}) {
+    const { data, amount } = this.db.get(id);
+    const keep = Object.entries(data).filter(([k]) =>
+      /^(custom|invoice|(item_name|item_number|quantity)_?\d*)$/.test(k),
+    );
+    const body = new URLSearchParams({
+      ...Object.fromEntries(keep),
+      txn_type: data.cmd === "_cart" || data.upload ? "cart" : "web_accept",
+      txn_id: id,
+      payment_status: status,
+      ...(status === "Pending" ? { pending_reason: "echeck" } : {}),
+      payment_type: status === "Completed" ? "instant" : "echeck",
+      payment_date: "12:00:00 Jan 01, 2030 PST",
+      mc_gross: amount.value,
+      mc_currency: amount.currency_code,
+      business: data.business,
+      receiver_email: data.business,
+      receiver_id: "FALSEPAID",
+      payer_email: "buyer@example.test",
+      payer_status: "verified",
+      first_name: "B",
+      last_name: "B",
+      charset: "utf-8",
+    }).toString();
+    if (!forged) this.issued.add(same(body));
+    return body;
   }
   pay(id) {
     const o = this.db.get(id);
@@ -543,6 +617,7 @@ export class FakeProvider {
     return [...this.db.values()].filter(
       (o) =>
         o.toss ||
+        o.ipn ||
         o.purchase_units ||
         o.resource === "payment" ||
         ["payment_intent", "checkout.session"].includes(o.object),
@@ -554,6 +629,18 @@ export class FakeProvider {
     if (minor !== undefined) return [minor / 100, minor];
     const v = +(o.totalAmount ?? o.amount?.value ?? o.purchase_units?.[0].amount.value);
     return o.toss ? [v] : [v, Math.round(v * 100)];
+  }
+  currency(o) {
+    const amount = o.amount ?? o.purchase_units?.[0].amount;
+    return (o.currency ?? amount?.currency ?? amount?.currency_code)?.toLowerCase();
+  }
+  // The genuine webhook about a payment that has not arrived
+  pending(id) {
+    const e = this.event(id);
+    const o = this.db.get(id);
+    e.data.object = o;
+    if (o.object === "payment_intent") e.type = "payment_intent.processing";
+    return e;
   }
   // The webhook body after a payment. forged: it says "paid" although no money moved
   event(id, forged) {
