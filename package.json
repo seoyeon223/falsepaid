@@ -1,0 +1,33 @@
+{
+  "name": "falsepaid",
+  "version": "0.1.0",
+  "description": "Finds orders that your app marks as paid although nobody paid: forged webhooks, reused payments, changed amounts. Stripe, PayPal, Mollie, Toss Payments.",
+  "type": "module",
+  "bin": {
+    "falsepaid": "bin/falsepaid.mjs"
+  },
+  "exports": "./src/index.mjs",
+  "files": [
+    "bin",
+    "src",
+    "examples"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "security",
+    "payments",
+    "stripe",
+    "paypal",
+    "mollie",
+    "tosspayments",
+    "webhook",
+    "business-logic",
+    "appsec"
+  ],
+  "license": "MIT"
+}
