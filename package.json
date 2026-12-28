@@ -1,7 +1,7 @@
 {
   "name": "falsepaid",
   "version": "0.1.0",
-  "description": "Finds orders that your app marks as paid although nobody paid: forged webhooks, reused payments, changed amounts. Stripe, PayPal, Mollie, Toss Payments.",
+  "description": "Test whether your app can be tricked into marking unpaid orders as paid (Stripe, PayPal, Mollie, Toss Payments)",
   "type": "module",
   "bin": {
     "falsepaid": "bin/falsepaid.mjs"
