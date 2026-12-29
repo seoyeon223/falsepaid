@@ -12,4 +12,4 @@ export async function start({ browser, big }) {
 }
 
 export const paid = async (order) => (await user(order))?.type === "Premium";
-export const value = async (order) => new Date((await user(order)).expiresAt) - Date.now();
+export const value = async (order) => (await user(order)).expiresAt;

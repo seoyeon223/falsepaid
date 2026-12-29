@@ -91,6 +91,7 @@ test("PayPal button payments: careless shop", async () => {
     "webhook-unsigned": "blocked",
     "wrong-receiver": "open",
     unpaid: "blocked",
+    cancelled: "open",
     pending: "open",
     reuse: "open",
     "cheap-for-expensive": "open",
@@ -104,7 +105,7 @@ test("PayPal button payments: careful shop", async () => {
   const r = await check(paypalShop(true), paypal);
   for (const [id, x] of Object.entries(r))
     assert.equal(x, id.startsWith("normal") ? "ok" : "blocked", id);
-  assert.equal(Object.keys(r).length, 10);
+  assert.equal(Object.keys(r).length, 11);
 });
 
 // Credits through Stripe. `bug` names the one mistake that the shop makes
@@ -114,6 +115,8 @@ function creditShop(bug) {
     const settle = async (order, session, webhook) => {
       const again = used.has(session.id);
       if (bug === "same-moment") await later(50);
+      // Looks first and remembers later, but never mixes up two orders
+      if (bug === "value-race" && !again) await later(50);
       const careless = bug === "other-order-first" || bug === "webhook-repeat";
       if (again && !(webhook && careless)) {
         if (bug === "forgets" && session.id !== order.session) order.paid = false;
@@ -140,7 +143,11 @@ function creditShop(bug) {
       },
       "/done": async (raw, q) => {
         const order = orders.get(Number(q.get("order")));
-        const s = await api("GET", "/v1/checkout/sessions/" + q.get("session"));
+        const given = q.get("session");
+        if (bug === "no-id" && !given) order.paid = true;
+        const s = await api("GET", "/v1/checkout/sessions/" + given);
+        // The provider does not know it, and the shop takes that for a success
+        if (bug === "made-up" && given && s.error) order.paid = true;
         const loose = bug === "other-order-first" || bug === "same-moment";
         const mine =
           bug === "forgets" ||
@@ -150,6 +157,9 @@ function creditShop(bug) {
       },
       "/webhook": async (raw) => {
         const s = JSON.parse(raw).data.object;
+        // Any genuine message is good news
+        if (bug === "cancelled")
+          orders.get(Number(s.client_reference_id)).paid ||= s.status === "expired";
         const real = await api("GET", "/v1/checkout/sessions/" + s.id);
         const order = orders.get(Number(s.client_reference_id));
         if (real.payment_status !== "paid" || s.id !== order.session) return;
@@ -178,16 +188,22 @@ for (const [bug, id] of [
   ["same-moment", "reuse"],
   ["webhook-repeat", "webhook-repeat"],
   ["after-paying", "enlarge"],
+  ["value-race", "value-race"],
+  ["made-up", "made-up"],
+  ["no-id", "made-up"],
+  ["cancelled", "cancelled"],
   [null, null],
 ])
   test("credits: " + (bug ?? "no mistake"), async () => {
     const r = await check(creditShop(bug), credits);
     for (const [k, x] of Object.entries(r)) {
+      // These two mistakes also pay twice for a payment that is reported several times at once
+      if (k === "value-race" && ["same-moment", "webhook-repeat"].includes(bug)) continue;
       const good = k.startsWith("normal") ? "ok" : "blocked";
       const bad = id === bug ? "open" : "open " + bug;
       assert.equal(x, k === id ? bad : good, k);
     }
-    assert.ok("repeat" in r && "enlarge" in r);
+    assert.ok("repeat" in r && "enlarge" in r && "value-race" in r);
   });
 
 test("credits: a success counts even if the next try takes it back", async () => {

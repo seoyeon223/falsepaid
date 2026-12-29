@@ -27,6 +27,8 @@ test("finds the holes of the careless shop", async () => {
     "webhook-common-key": "open",
     pending: "open",
     unpaid: "blocked",
+    "made-up": "blocked",
+    cancelled: "blocked",
     reuse: "open",
     "cheap-for-expensive": "open",
     "lower-amount": "open",
@@ -42,7 +44,7 @@ test("reports no hole in the careful shop", async () => {
   assert.equal(r.normal, "ok");
   assert.equal(r["normal-again"], "ok");
   const rest = Object.entries(r).filter(([id]) => !id.startsWith("normal"));
-  assert.equal(rest.length, 12);
+  assert.equal(rest.length, 14);
   for (const [id, x] of rest) assert.equal(x, "blocked", id);
 });
 

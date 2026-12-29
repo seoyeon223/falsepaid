@@ -52,7 +52,9 @@ export async function main(argv) {
     if (p[0] === "demo") return await demo(text);
     if (p[0] === "docker") return docker(o);
     if (p[0] === "serve") return await serve(o);
-    if (p[0] === "check" && p[1] && o.app) return await check(p[1], o, text);
+    if (p[0] === "check" && p[1] && !o.app)
+      throw Error("--app is missing: the address of your app, such as http://127.0.0.1:3000");
+    if (p[0] === "check" && p[1]) return await check(p[1], o, text);
   } catch (e) {
     console.error(explain(e));
     return 2;
@@ -131,6 +133,7 @@ export function verdict(results) {
 
 async function check(file, o, text) {
   await assertLocal(o.app);
+  if (!fs.existsSync(file)) throw Error(`${file} does not exist`);
   if (o.env) process.env.FALSEPAID_ENV = path.resolve(o.env);
   process.env.URL = o.app;
   const { provider } = await open(o);
@@ -167,5 +170,6 @@ async function demo(text) {
     server.close();
     provider.stop();
   }
+  console.log(`\n${text.next}`);
   return 0;
 }

@@ -18,6 +18,8 @@ HOLE     Forged webhook signed with a wrong secret
 HOLE     Forged webhook signed with an empty secret
 HOLE     Forged webhook signed with a common default secret
 blocked  Claim success without paying
+blocked  Claim success with a made-up payment id
+blocked  Cancel the payment, then claim success
 HOLE     Finish with a payment that has not arrived yet
 HOLE     Use one payment for a second order
 HOLE     Finish an expensive order with a cheap payment
@@ -33,6 +35,8 @@ The demo then runs the same checks on a fixed copy of the shop, where all of the
 
 - Webhooks with no signature, a wrong secret, an empty secret, or a default like `whsec_test`. The last two catch apps where the secret was never configured.
 - Opening the success URL without paying.
+- Opening it with a made-up payment id, or with none.
+- Cancelling the payment, then reporting success. The provider's genuine message about the cancelled payment is sent too.
 - Reporting success after the card was declined.
 - Slow payment methods on Stripe, Mollie and PayPal, such as a bank debit: the checkout is finished but the money hasn't arrived.
 - Using one payment for two orders: one after the other, the wrong order first, and both at the same moment.
@@ -42,7 +46,7 @@ The demo then runs the same checks on a fixed copy of the shop, where all of the
 - Mixing up two products: the page sends the laptop's id with the sticker's price id (needs `item`, see below).
 - PayPal button payments (IPN): paying into the attacker's own PayPal account.
 - Adding items after the payment has started, or right after it was made (needs `enlarge`, see below).
-- Confirming one payment several times, or receiving one webhook several times, to collect credits or days more than once (needs `value`).
+- Confirming one payment several times, or receiving one webhook several times, to collect credits or days more than once (needs `value`). This includes the webhook and the success page arriving at the same moment.
 
 A normal payment runs before and after all this. If the first one fails, nothing else runs, since "blocked" would mean nothing in an app where payments don't work at all. If the last one fails, the blocked results are changed to unknown.
 
@@ -108,7 +112,7 @@ A few apps need more than that:
 | `finish({ browser, order, payment })` | the payment widget reports back through JavaScript, not a redirect |
 | `enlarge({ browser, order })` | an order can still grow after payment starts |
 | `item(order)` | you want the check that mixes up two products; return what the customer gets, for example the product ids |
-| `value(order)` | the customer gets something countable, like credits or an expiry date |
+| `value(order)` | the customer gets something countable, like credits (return a number) or an expiry date (return the date) |
 | `webhookOnly = true` | there's no checkout, only a webhook; `start` gets `intent(amount)` to create a payment |
 
 With Toss Payments, call `toss(orderId, amount, successUrl)` inside `start` where the payment window would open.
@@ -148,7 +152,7 @@ I ran it on releases from before and after a public fix:
 - For PayPal Orders, only unsigned webhooks are tried.
 - The quantity and mixing checks compare what `start` sends for the two products. They need fields: a quantity written into the text of a GraphQL query is not seen, one in its variables is.
 - An app that limits requests (status 429) gets the pause it asks for, so the checks take longer. Turn the limit off if you can.
-- The "same moment" attempts depend on timing. An app that passes once may fail on the next run.
+- The "same moment" attempts, for orders and for credits, depend on timing. An app that passes once may fail on the next run.
 - If a result says "blocked" with a note about a server error, check your logs. The app may have crashed rather than refused.
 
 Please only run this on software you host yourself. If you find a bug in someone else's project, tell the maintainers privately before you write about it.

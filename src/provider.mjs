@@ -516,6 +516,19 @@ export class FakeProvider {
     });
     return (o.latest_charge = this.charge(o, "failed"));
   }
+  // The customer gave up. Returns the genuine webhook about that, if the provider sends one
+  cancel(id) {
+    const o = this.db.get(id);
+    if (o.resource === "payment") o.status = "canceled";
+    const session = o.object === "checkout.session";
+    if (!session && o.object !== "payment_intent") return undefined;
+    o.status = session ? "expired" : "canceled";
+    const type = session ? "checkout.session.expired" : "payment_intent.canceled";
+    const list = this.hooks.at(-1)?.enabled_events ?? [];
+    // Stripe sends only the events that the app asked for
+    if (list.length && !list.includes(type) && !list.includes("*")) return undefined;
+    return { ...this.envelope(type), data: { object: o } };
+  }
   // The customer chose a slow method, such as a bank debit. Nothing has been received yet
   hold(id) {
     const o = this.db.get(id);
@@ -683,6 +696,18 @@ export class FakeProvider {
     if (o.object === "payment_intent") e.type = "payment_intent.processing";
     return e;
   }
+  envelope(type) {
+    return {
+      id: rid("evt_"),
+      object: "event",
+      created: Math.floor(Date.now() / 1000),
+      livemode: !!this.live,
+      pending_webhooks: 1,
+      request: null,
+      api_version: this.hooks.at(-1)?.api_version ?? "2020-08-27",
+      type,
+    };
+  }
   // The webhook body after a payment. forged: it says "paid" although no money moved
   event(id, forged) {
     let o = this.db.get(id);
@@ -697,14 +722,7 @@ export class FakeProvider {
       };
     const pi = o.object === "payment_intent";
     return {
-      id: rid("evt_"),
-      object: "event",
-      created: Math.floor(Date.now() / 1000),
-      livemode: !!this.live,
-      pending_webhooks: 1,
-      request: null,
-      api_version: this.hooks.at(-1)?.api_version ?? "2020-08-27",
-      type: pi ? "payment_intent.succeeded" : "checkout.session.completed",
+      ...this.envelope(pi ? "payment_intent.succeeded" : "checkout.session.completed"),
       data: {
         object: pi
           ? { ...o, status: "succeeded", amount_received: o.amount }

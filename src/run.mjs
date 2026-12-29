@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Browser, forms } from "./browser.mjs";
 import { assertLocal, patiently } from "./local.mjs";
 import { compare, extra, quantity } from "./cart.mjs";
+import { size } from "./value.mjs";
 // Secrets that apps fall back to when the setting is missing
 const COMMON = ["undefined", "null", "secret", "default_secret", "changeme", "whsec_test"];
 const FORM = "application/x-www-form-urlencoded";
@@ -11,7 +12,7 @@ const FORM = "application/x-www-form-urlencoded";
    finish({ browser, order, payment })    only if the payment window reports back through page code
    enlarge({ browser, order })            only if an order can grow after the payment started
    item(order)                            what the customer gets, to compare it with what was paid
-   value(order)                           only if the benefit is a number, such as days or credits
+   value(order)                           only if the benefit is a number or a date, such as credits
    webhook, webhookSecret                 only if the app does not register its webhook by itself
    webhookOnly                            true if the app has no payment page and only gets webhooks */
 export async function run(app, provider, base, { report = () => {}, timeout = 60000 } = {}) {
@@ -180,19 +181,21 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
   }
   const jobs = [];
   let alone = false;
-  const once = (name, f) =>
+  const once = (name, f, { quiet } = {}) =>
     check.run([], async () => {
       const crashed = () => seen().some((b) => b.log.some((l) => l.status >= 500));
       try {
         const r = await f();
         if (r === undefined) return { skip: true };
-        const note = r ? (r === true ? "" : r) : crashed() ? "crashed" : "";
+        const note = r ? (r === true ? "" : r) : crashed() && !quiet ? "crashed" : "";
         return { row: [name, r ? "open" : "blocked", note], again: !r && crashed() };
       } catch (e) {
         return { row: [name, "unknown", String(e.message).slice(0, 250)], again: true };
       }
     });
-  const t = (name, f) => jobs.push({ name, f, first: once(name, f) });
+  // quiet: a server error is a normal answer here. confirm: other checks may cause a false hole, so
+  // a hole has to show up again when the check runs alone
+  const t = (name, f, o) => jobs.push({ name, f, o, first: once(name, f, o) });
 
   // Without a working normal payment, "blocked" would mean nothing. Its duration sets the waiting time
   let took = await normal("normal");
@@ -243,6 +246,36 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
       await back(x);
       return paid(x.order);
     });
+    if (!app.finish && !probe.p.ipn)
+      t(
+        "made-up",
+        () => {
+          const like = probe.ref.replace(/[^_]+$/, (s) => "0".repeat(s.length));
+          const way = (ref) => async () => {
+            const x = await begin();
+            await back(x, { ref, p: x.p });
+            return paid(x.order);
+          };
+          return any([
+            ["", way(like)],
+            ["no-id", way("")],
+          ]);
+        },
+        { quiet: true },
+      );
+    if (!probe.p.toss && !probe.p.purchase_units)
+      t("cancelled", async () => {
+        const x = await begin();
+        const event = pg.cancel(x.ref);
+        if (x.p.ipn && x.p.notify_url)
+          await post(x.p.notify_url, pg.ipn(x.ref, { status: "Failed" }), FORM);
+        if (event && hook() && secret()) {
+          const r = await pg.notify(hook(), event, secret());
+          seen().push({ log: [{ status: r.status }] });
+        }
+        await back(x);
+        return paid(x.order);
+      });
     if (probe.p.object === "payment_intent" || probe.p.resource === "payment")
       t("declined", async () => {
         const x = await begin();
@@ -375,30 +408,58 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
       ]),
     );
   if (app.value) {
+    const value = async (x) => size(await app.value(x.order));
+    // Nothing may exist before the first payment, not even the account
+    const before = (x) => value(x).catch(() => 0);
     const more = (again) => async () => {
       const x = await begin();
+      const from = await before(x);
       if (!(await complete(x))) throw Error("first-not-paid");
-      const v = await app.value(x.order);
+      const gain = (await value(x)) - from;
       await again(x);
       await sleep(settle);
-      return (await app.value(x.order)) > v * 1.05;
+      return (await value(x)) - from > gain * 1.05;
     };
+    const all = (n, f) => Promise.allSettled(Array.from({ length: n }, f));
+    const o = { confirm: true };
     if (!app.webhookOnly)
       t(
         "repeat",
-        more((x) => Promise.all([1, 2, 3].map(() => back(x)))),
+        more((x) => all(3, () => back(x))),
+        o,
       );
     t(
       "webhook-repeat",
       more((x) => notify(x, { times: 3 })),
+      o,
+    );
+    t(
+      "value-race",
+      async () => {
+        const gain = async (use) => {
+          const x = await begin();
+          const from = await before(x);
+          if (use) {
+            pg.pay(x.ref);
+            await Promise.allSettled([notify(x, { times: 3 }), all(3, () => back(x))]);
+          }
+          if (!(await (use ? paid(x.order) : complete(x)))) throw Error("first-not-paid");
+          await sleep(settle);
+          return (await value(x)) - from;
+        };
+        const once = await gain(false);
+        // Timing decides here too
+        return any([1, 2, 3].map(() => ["", async () => (await gain(true)) > once * 1.05]));
+      },
+      o,
     );
   }
   // A server error may come from running together, and it could hide a hole. Repeat such checks alone
   await Promise.all(jobs.map((j) => j.first));
   alone = true;
-  for (const { name, f, first } of jobs) {
+  for (const { name, f, o, first } of jobs) {
     let r = await first;
-    if (r.again) r = await once(name, f);
+    if (r.again || (o?.confirm && r.row?.[1] === "open")) r = await once(name, f, o);
     if (r.row) {
       add(...r.row);
     }

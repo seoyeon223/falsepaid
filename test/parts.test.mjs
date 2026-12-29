@@ -11,6 +11,7 @@ import { certs } from "../src/certs.mjs";
 import { assertLocal } from "../src/local.mjs";
 import { FakeProvider } from "../src/provider.mjs";
 import { TEXT } from "../src/text.mjs";
+import { size } from "../src/value.mjs";
 
 const bin = new URL("../bin/falsepaid.mjs", import.meta.url).pathname;
 const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), "falsepaid-"));
@@ -80,4 +81,16 @@ test("an app that limits requests gets the pause that it asks for", async () => 
   const page = await new Browser(`http://127.0.0.1:${server.address().port}`).get("/");
   server.close();
   assert.deepEqual([page.status, seen], [200, 2]);
+});
+
+test("values: numbers stay, dates become the days that are left", () => {
+  const day = 86400000;
+  const at = Date.now() + 30 * day;
+  assert.equal(size(10), 10);
+  assert.equal(size("10.5"), 10.5);
+  assert.equal(size(null), 0);
+  for (const v of [new Date(at), new Date(at).toISOString(), at, Math.floor(at / 1000)])
+    assert.equal(Math.round(size(v)), 30);
+  assert.equal(size(Date.now() - day), 0);
+  assert.throws(() => size("soon"), /bad-value/);
 });
