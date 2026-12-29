@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { forms } from "../src/browser.mjs";
+import { Browser, forms } from "../src/browser.mjs";
 import { certs } from "../src/certs.mjs";
 import { assertLocal } from "../src/local.mjs";
 import { FakeProvider } from "../src/provider.mjs";
@@ -67,4 +68,16 @@ test("forms are read like a browser would send them", () => {
 
 test("both languages have the same words", () => {
   assert.deepEqual(Object.keys(TEXT.ko).sort(), Object.keys(TEXT.en).sort());
+});
+
+test("an app that limits requests gets the pause that it asks for", async () => {
+  let seen = 0;
+  const server = http.createServer((q, r) => {
+    r.writeHead(++seen === 1 ? 429 : 200, { "retry-after": "1" });
+    r.end();
+  });
+  await new Promise((k) => server.listen(0, "127.0.0.1", k));
+  const page = await new Browser(`http://127.0.0.1:${server.address().port}`).get("/");
+  server.close();
+  assert.deepEqual([page.status, seen], [200, 2]);
 });

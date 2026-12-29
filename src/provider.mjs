@@ -4,7 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { assertLocal } from "./local.mjs";
+import { assertLocal, patiently } from "./local.mjs";
 const rid = (p) => p + crypto.randomBytes(10).toString("hex");
 // Stripe sends nested values as a[b][0][c]=1
 const unform = (s) => {
@@ -32,6 +32,20 @@ export const HOSTS = [
   "www.sandbox.paypal.com",
   "api.tosspayments.com",
 ];
+// What the customer types on Stripe's payment page
+const BUYER = {
+  name: "B B",
+  email: "buyer@example.test",
+  phone: null,
+  address: {
+    line1: "s 1",
+    line2: null,
+    city: "x",
+    state: "NY",
+    postal_code: "10001",
+    country: "US",
+  },
+};
 // Without the real host name (plain HTTP with a changed base URL), the path tells the provider
 const guess = (path) =>
   /^\/v1\/oauth2|^\/v2\/checkout/.test(path)
@@ -134,8 +148,14 @@ export class FakeProvider {
           },
         },
       ];
+    // Stripe takes whole numbers only, and nothing below zero
+    const bad = (param) => [
+      400,
+      { error: { type: "invalid_request_error", param, message: `Invalid ${param}` } },
+    ];
     if (a[0] === "payment_intents") {
       if (m === "POST" && !a[1]) {
+        if (!/^\d+$/.test(b.amount) || +b.amount < 1) return bad("amount");
         const o = {
           id: rid("pi_"),
           object: "payment_intent",
@@ -171,8 +191,12 @@ export class FakeProvider {
     }
     if (a[0] === "checkout") {
       if (m === "POST" && !a[2]) {
-        const li = Object.values(b.line_items || b.subscription_data?.items || {}),
-          amt = li.reduce(
+        const li = Object.values(b.line_items || b.subscription_data?.items || {});
+        for (const l of li) {
+          if (!/^[1-9]\d*$/.test(l.quantity ?? 1)) return bad("line_items[quantity]");
+          if (!/^\d+$/.test(l.price_data?.unit_amount ?? 0)) return bad("line_items[unit_amount]");
+        }
+        const amt = li.reduce(
             (s, l) =>
               s +
               (+l.quantity || 1) *
@@ -199,6 +223,12 @@ export class FakeProvider {
             success_url: b.success_url,
             livemode: false,
             created: Math.floor(Date.now() / 1000),
+            items: li.map((l) => ({
+              id: rid("li_"),
+              object: "item",
+              quantity: +(l.quantity ?? 1),
+              price: this.db.get(l.price ?? l.plan) ?? { object: "price", ...l.price_data },
+            })),
           };
         o.url = "https://checkout.stripe.com/c/pay/" + o.id;
         if (o.mode === "subscription")
@@ -212,6 +242,8 @@ export class FakeProvider {
         return [200, o];
       }
       const o = this.db.get(a[2]);
+      if (o && a[3] === "line_items")
+        return [200, { object: "list", data: o.items, has_more: false, url: p }];
       return o ? [200, o] : miss;
     }
     if (a[0] === "webhook_endpoints") {
@@ -319,22 +351,24 @@ export class FakeProvider {
     if (a[0] === "customers") return [201, { resource: "customer", id: rid("cst_") }];
     if (a[0] !== "payments") return [404, { status: 404, title: "Not Found", detail: "none" }];
     if (m === "POST") {
-      const b = JSON.parse(d),
-        o = {
-          resource: "payment",
-          id: rid("tr_"),
-          mode: "test",
-          createdAt: new Date().toISOString(),
-          amount: b.amount,
-          description: b.description,
-          method: [b.method].flat()[0] || null,
-          metadata: b.metadata || null,
-          status: "open",
-          profileId: "pfl_x",
-          sequenceType: "oneoff",
-          redirectUrl: b.redirectUrl,
-          webhookUrl: b.webhookUrl,
-        };
+      const b = JSON.parse(d);
+      if (!(+b.amount?.value > 0))
+        return [422, { status: 422, title: "Unprocessable Entity", detail: "Invalid amount" }];
+      const o = {
+        resource: "payment",
+        id: rid("tr_"),
+        mode: "test",
+        createdAt: new Date().toISOString(),
+        amount: b.amount,
+        description: b.description,
+        method: [b.method].flat()[0] || null,
+        metadata: b.metadata || null,
+        status: "open",
+        profileId: "pfl_x",
+        sequenceType: "oneoff",
+        redirectUrl: b.redirectUrl,
+        webhookUrl: b.webhookUrl,
+      };
       o._links = {
         self: { href: "https://api.mollie.com/v2/payments/" + o.id, type: "application/hal+json" },
         checkout: { href: "https://www.mollie.com/checkout/" + o.id, type: "text/html" },
@@ -361,6 +395,8 @@ export class FakeProvider {
       ];
     if (!p.startsWith("/v2/checkout/orders")) return no(404, "INVALID_RESOURCE_ID");
     if (m === "POST" && !a[0]) {
+      if (b.purchase_units?.some((u) => !(+u.amount?.value > 0)))
+        return no(422, "CANNOT_BE_ZERO_OR_NEGATIVE");
       const id = crypto.randomBytes(9).toString("hex").slice(0, 17).toUpperCase(),
         o = {
           id,
@@ -485,7 +521,8 @@ export class FakeProvider {
     const o = this.db.get(id);
     o.held = true;
     if (o.object === "payment_intent") o.status = "processing";
-    else if (o.object === "checkout.session") o.status = "complete";
+    else if (o.object === "checkout.session")
+      Object.assign(o, { status: "complete", customer_details: BUYER });
     else if (o.purchase_units) o.status = "APPROVED";
     else o.status = "pending";
   }
@@ -548,7 +585,11 @@ export class FakeProvider {
         payment_method: o.payment_method ?? "pm_x",
       });
     else if (o.object === "checkout.session")
-      Object.assign(o, { payment_status: "paid", status: "complete" });
+      Object.assign(o, {
+        payment_status: "paid",
+        status: "complete",
+        customer_details: BUYER,
+      });
     else if (o.toss) o.status = "IN_PROGRESS";
     else if (o.purchase_units) o.status = "APPROVED";
     else Object.assign(o, { status: "paid", paidAt: new Date().toISOString() });
@@ -610,7 +651,7 @@ export class FakeProvider {
         .createHmac("sha256", sign)
         .update(t + "." + body)
         .digest("hex")}`;
-    return fetch(url, { method: "POST", headers: h, body });
+    return patiently(url, { method: "POST", headers: h, body });
   }
   // Payments that the app created at the provider
   payments() {
@@ -667,7 +708,7 @@ export class FakeProvider {
       data: {
         object: pi
           ? { ...o, status: "succeeded", amount_received: o.amount }
-          : { ...o, payment_status: "paid", status: "complete" },
+          : { customer_details: BUYER, ...o, payment_status: "paid", status: "complete" },
       },
     };
   }

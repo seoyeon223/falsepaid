@@ -26,3 +26,15 @@ export async function assertLocal(url) {
   if (!seen.has(host)) seen.set(host, await check(host).catch(() => false));
   if (!seen.get(host)) throw Error(`refused: ${host} is not on this computer or a private network`);
 }
+
+// fetch, but an app that limits how many requests it takes gets the pause that it asks for
+export async function patiently(url, init) {
+  for (let tries = 0; ; tries++) {
+    const r = await fetch(url, init);
+    if (r.status !== 429 || tries === 5) return r;
+    await r.text();
+    const header = (name) => Number(r.headers.get(name)) || 0;
+    const wait = header("ratelimit-reset") || header("retry-after") || 5;
+    await new Promise((k) => setTimeout(k, Math.min(wait, 90) * 1000 + 200));
+  }
+}

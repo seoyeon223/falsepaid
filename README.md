@@ -23,6 +23,8 @@ HOLE     Use one payment for a second order
 HOLE     Finish an expensive order with a cheap payment
 HOLE     Lower the amount before paying
 HOLE     Pay the same number in a weaker currency
+HOLE     Order a negative or fractional quantity (the order was for 0.01 of the product)
+HOLE     Get the expensive product at the price of a cheap one (the page sent "amount" of the cheap product)
 ```
 
 The demo then runs the same checks on a fixed copy of the shop, where all of them are blocked.
@@ -36,6 +38,8 @@ The demo then runs the same checks on a fixed copy of the shop, where all of the
 - Using one payment for two orders: one after the other, the wrong order first, and both at the same moment.
 - Paying for a cheap order and using that payment on an expensive one.
 - Changing the amount in the request before paying, or the currency (99 rupiah instead of 99 dollars).
+- Ordering a negative or fractional quantity, such as a laptop and -2 stickers.
+- Mixing up two products: the page sends the laptop's id with the sticker's price id (needs `item`, see below).
 - PayPal button payments (IPN): paying into the attacker's own PayPal account.
 - Adding items after the payment has started, or right after it was made (needs `enlarge`, see below).
 - Confirming one payment several times, or receiving one webhook several times, to collect credits or days more than once (needs `value`).
@@ -103,12 +107,13 @@ A few apps need more than that:
 | `webhook`, `webhookSecret` | the app doesn't register its own webhook |
 | `finish({ browser, order, payment })` | the payment widget reports back through JavaScript, not a redirect |
 | `enlarge({ browser, order })` | an order can still grow after payment starts |
+| `item(order)` | you want the check that mixes up two products; return what the customer gets, for example the product ids |
 | `value(order)` | the customer gets something countable, like credits or an expiry date |
 | `webhookOnly = true` | there's no checkout, only a webhook; `start` gets `intent(amount)` to create a payment |
 
 With Toss Payments, call `toss(orderId, amount, successUrl)` inside `start` where the payment window would open.
 
-[examples/apps](examples/apps) has working files for Ghost, WooCommerce, pretix, Odoo, Vendure, FOSSBilling and YoungCart. They're between 20 and 41 lines.
+[examples/apps](examples/apps) has working files for Ghost, WooCommerce, pretix, Odoo, Vendure, FOSSBilling, EverShop and YoungCart. Most are under 40 lines.
 
 ### Running the checks
 
@@ -132,6 +137,8 @@ I ran it on releases from before and after a public fix:
 | n8n, Stripe trigger | 2.23.4, found | 2.24.0, blocked | forged webhooks accepted |
 | FOSSBilling, PayPal | 0.8.3, found | 0.8.4, blocked | paying the attacker's PayPal account counts |
 | TastyIgniter, Mollie | 4.3.0, found | 4.3.1, blocked | $5 payment completes a $99 order |
+| [ecommerce-template](https://github.com/MarcosCamara01/ecommerce-template), Stripe | before e6b364c, found | e6b364c, blocked | expensive product at the price of a cheap one |
+| EverShop, Stripe | 2.4.0, found | no fixed release yet | negative quantity lowers the total (CVE-2026-142305) |
 
 ## Known limits
 
@@ -139,6 +146,8 @@ I ran it on releases from before and after a public fix:
 - The fake provider only implements what the apps above use. If yours calls something else, the normal payment fails and nothing else runs.
 - Some client libraries ship their own CA list and will reject the test certificate. The Node client for Mollie is one.
 - For PayPal Orders, only unsigned webhooks are tried.
+- The quantity and mixing checks compare what `start` sends for the two products. They need fields: a quantity written into the text of a GraphQL query is not seen, one in its variables is.
+- An app that limits requests (status 429) gets the pause it asks for, so the checks take longer. Turn the limit off if you can.
 - The "same moment" attempts depend on timing. An app that passes once may fail on the next run.
 - If a result says "blocked" with a note about a server error, check your logs. The app may have crashed rather than refused.
 

@@ -194,3 +194,132 @@ test("credits: a success counts even if the next try takes it back", async () =>
   const r = await check(creditShop("forgets"), credits);
   assert.equal(r["cheap-for-expensive"], "open");
 });
+
+// A cart. `bug` names the one mistake. "single" keeps only the last product, which is no mistake
+const PRICES = { sticker: 5, laptop: 99 };
+function cartShop(bug) {
+  return ({ api, orders, url }) => {
+    const carts = new Map();
+    const good = (n) =>
+      bug === "fraction" ? n > 0 : Number.isInteger(n) && (n > 0 || bug === "negative");
+    const pay = async (lines, base) => {
+      if (!lines.length) return "{}";
+      const id = orders.size + 1;
+      const total = lines.reduce((s, l) => s + PRICES[l.price] * l.quantity * 100, 0);
+      orders.set(id, { item: lines[0].product, total, paid: false });
+      const s = await api("POST", "/v1/checkout/sessions", {
+        mode: "payment",
+        success_url: `${base}/done?order=${id}&session={CHECKOUT_SESSION_ID}`,
+        "line_items[0][price_data][currency]": "usd",
+        "line_items[0][price_data][unit_amount]": Math.round(total),
+      });
+      if (s.error) return JSON.stringify({ error: s.error.message });
+      orders.get(id).session = s.id;
+      return JSON.stringify({ id });
+    };
+    const line = (x) => ({ ...x, price: bug === "stripeId" ? x.stripeId : x.product });
+    const put = (x) => {
+      const cart = Number(x.cart);
+      const quantity = bug === "single" ? 1 : Number(x.quantity);
+      if (!good(quantity)) return "{}";
+      if (bug === "single") carts.set(cart, []);
+      carts.get(cart).push(line({ ...x, quantity }));
+      return "{}";
+    };
+    return {
+      "/cart": (raw) => {
+        const id = carts.size + 1;
+        carts.set(id, []);
+        return JSON.stringify({ id });
+      },
+      "/add": (raw) => put(JSON.parse(raw)),
+      "/get-add": (raw, q) => put(Object.fromEntries(q)),
+      "/change": (raw) => {
+        const x = JSON.parse(raw);
+        const cart = carts.get(x.cart);
+        // Taking a negative number for "remove this" is fine
+        if (!cart[1]) return "{}";
+        if (x.quantity < 1 && bug !== "below-zero") cart.splice(1);
+        else cart[1].quantity = x.quantity;
+        return "{}";
+      },
+      "/pay": (raw) => {
+        const x = JSON.parse(raw);
+        return pay(carts.get(x.cart), x.base);
+      },
+      "/order": (raw) => {
+        const x = JSON.parse(raw);
+        if (!x.items.every((l) => good(l.quantity))) return "{}";
+        return pay(x.items.map(line), x.base);
+      },
+      "/done": async (raw, q) => {
+        const order = orders.get(Number(q.get("order")));
+        const s = await api("GET", "/v1/checkout/sessions/" + q.get("session"));
+        if (s.payment_status === "paid" && s.id === order.session) order.paid = true;
+      },
+    };
+  };
+}
+const product = (big) => {
+  const name = big ? "laptop" : "sticker";
+  return { product: name, stripeId: name, quantity: 1 };
+};
+const byRequest = (orders) => ({
+  start: async ({ browser, big }) => {
+    const { id: cart } = await browser.json("POST", "/cart", {});
+    await browser.json("POST", "/add", { cart, ...product(big) });
+    return (await browser.json("POST", "/pay", { cart, base: browser.base })).id;
+  },
+  item: (id) => orders.get(id).item,
+});
+const byLink = (orders) => ({
+  start: async ({ browser, big }) => {
+    const { id: cart } = await browser.json("POST", "/cart", {});
+    await browser.get("/get-add?" + new URLSearchParams({ cart, ...product(big) }));
+    return (await browser.json("POST", "/pay", { cart, base: browser.base })).id;
+  },
+  item: (id) => orders.get(id).item,
+});
+const byList = (orders) => ({
+  start: async ({ browser, big }) =>
+    (await browser.json("POST", "/order", { items: [product(big)], base: browser.base })).id,
+  item: (id) => orders.get(id).item,
+});
+
+const withExtra = (orders) => ({
+  start: async ({ browser, big }) => {
+    const { id: cart } = await browser.json("POST", "/cart", {});
+    await browser.json("POST", "/add", { cart, ...product(big) });
+    await browser.json("POST", "/add", { cart, ...product(false) });
+    await browser.json("POST", "/change", { cart, quantity: 2 });
+    return (await browser.json("POST", "/pay", { cart, base: browser.base })).id;
+  },
+  item: (id) => orders.get(id).item,
+});
+for (const bug of ["below-zero", null])
+  test(`cart, changed later: ${bug ?? "no mistake"}`, async () => {
+    const r = await check(cartShop(bug), withExtra);
+    for (const [k, x] of Object.entries(r)) {
+      const good = k.startsWith("normal") ? "ok" : "blocked";
+      assert.equal(x, k === "quantity" && bug ? "open " + bug : good, k);
+    }
+  });
+
+for (const [way, connect] of Object.entries({
+  "one request each": byRequest,
+  "a list": byList,
+  links: byLink,
+}))
+  for (const [bug, id, note] of [
+    ["negative", "quantity", "negative"],
+    ["fraction", "quantity", "fraction"],
+    ["stripeId", "mixed-fields", "field:stripeId"],
+    ["single"],
+    [null],
+  ])
+    test(`cart, ${way}: ${bug ?? "no mistake"}`, async () => {
+      const r = await check(cartShop(bug), connect);
+      assert.ok("quantity" in r && "mixed-fields" in r);
+      for (const [k, x] of Object.entries(r))
+        assert.equal(x, k === id ? "open " + note : k.startsWith("normal") ? "ok" : "blocked", k);
+    });

@@ -20,7 +20,7 @@ const buyer = {
 };
 
 export async function start({ browser, big }) {
-  await browser.get("/?add-to-cart=" + (big ? env.BIG : env.SMALL));
+  await browser.get(`/?add-to-cart=${big ? env.BIG : env.SMALL}&quantity=1`);
   const { data } = await browser.fill("/?page_id=" + env.CHECKOUT, buyer);
   const { redirect, messages } = JSON.parse((await browser.post("/?wc-ajax=checkout", data)).text);
   if (!redirect) throw Error(messages);

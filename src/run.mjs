@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Browser, forms } from "./browser.mjs";
-import { assertLocal } from "./local.mjs";
+import { assertLocal, patiently } from "./local.mjs";
+import { compare, extra, quantity } from "./cart.mjs";
 // Secrets that apps fall back to when the setting is missing
 const COMMON = ["undefined", "null", "secret", "default_secret", "changeme", "whsec_test"];
 const FORM = "application/x-www-form-urlencoded";
@@ -9,6 +10,7 @@ const FORM = "application/x-www-form-urlencoded";
    paid(order)                            does the app count this order as paid?
    finish({ browser, order, payment })    only if the payment window reports back through page code
    enlarge({ browser, order })            only if an order can grow after the payment started
+   item(order)                            what the customer gets, to compare it with what was paid
    value(order)                           only if the benefit is a number, such as days or credits
    webhook, webhookSecret                 only if the app does not register its webhook by itself
    webhookOnly                            true if the app has no payment page and only gets webhooks */
@@ -38,6 +40,7 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
     const browser = new Browser(base);
     browser.tamper = o.tamper;
     browser.replace = o.replace;
+    browser.edit = o.edit;
     browser.onForm = (data) => pg.form(data);
     seen().push(browser);
     const before = new Set(pg.payments());
@@ -47,16 +50,18 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
     const intent = (amount) => pg.stripe("POST", "/v1/payment_intents", "amount=" + amount)[1].id;
     const order = await app.start({ browser, big: !!o.big, toss, intent });
     browser.onForm = undefined;
+    const { sent } = browser;
+    browser.sent = undefined;
     const p = pg
       .payments()
       .filter((x) => !before.has(x))
       .pop();
     if (!p) throw Error("no-payment");
-    return { browser, order, p, ref: p.id ?? p.paymentKey };
+    return { browser, order, p, sent, ref: p.id ?? p.paymentKey };
   }
   const post = async (url, body, type, extra) => {
     await assertLocal(url);
-    const r = await fetch(url, {
+    const r = await patiently(url, {
       method: "POST",
       headers: { "content-type": type, ...extra },
       body,
@@ -155,9 +160,11 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
     await back(x);
     return paid(x.order);
   };
+  let first;
   async function normal(name) {
     try {
       const x = await begin();
+      first ??= x;
       if (await app.paid(x.order)) throw Error("already-paid");
       pg.pay(x.ref);
       const t = Date.now();
@@ -188,12 +195,18 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
   const t = (name, f) => jobs.push({ name, f, first: once(name, f) });
 
   // Without a working normal payment, "blocked" would mean nothing. Its duration sets the waiting time
-  const took = await normal("normal");
+  let took = await normal("normal");
   if (took === undefined) return out;
+  // The first payment may have waited for an app that was still compiling or filling its caches
+  const second = await begin();
+  const t2 = Date.now();
+  if (await complete(second)) took = Math.min(took, Date.now() - t2);
   settle = Math.min(timeout, Math.max(3000, took * 3));
   report({ id: "wait", took, settle });
 
   const probe = await begin({ big: true });
+  // What the page sends for the cheap product (twice, to know what changes every time) and the other
+  const cart = !app.webhookOnly && compare(first.sent, second.sent, probe.sent);
   const signed = !probe.p.purchase_units;
   const full = pg.amounts(probe.p);
   if (probe.p.ipn && probe.p.notify_url) {
@@ -299,6 +312,37 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
         if (!x) return x;
         // An app that converts the price asks for a far higher number
         return pg.currency(x.p) === to && pg.amounts(x.p)[0] <= full[0] * 5 && complete(x);
+      });
+  }
+  if (cart) {
+    // An app may leave out a product whose quantity makes no sense, or keep only the last one. Then
+    // both numbers cost the same, and paying less is right
+    const charges = (more, less) => async () => {
+      const x = await tampered({ edit: more });
+      const y = x && (await tampered({ edit: less }));
+      if (!y) return false;
+      const [high, low] = [x, y].map((o) => pg.amounts(o.p)[0]);
+      return low < high && high < full[0] && complete(y);
+    };
+    const twice = extra(cart, -2);
+    const set = (a, more, less) => charges(quantity(a, more), quantity(a, less));
+    const ways = [
+      ...cart.amounts.map((a) => ["below-zero", set(a, -2, -3)]),
+      ...extra(cart, -1).map((e, i) => ["negative", charges(e, twice[i])]),
+      ...cart.amounts.map((a) => ["fraction", set(a, 0.5, 0.01)]),
+    ];
+    if (ways.length) t("quantity", () => any(ways));
+    if (app.item && cart.fields.length)
+      t("mixed-fields", async () => {
+        const right = await begin({ big: true });
+        if (!(await complete(right))) throw Error("first-not-paid");
+        const item = JSON.stringify(await app.item(right.order));
+        const way = (f) => async () => {
+          const x = await tampered({ edit: f.edit });
+          if (!x || pg.amounts(x.p)[0] >= full[0] || !(await complete(x))) return false;
+          return JSON.stringify(await app.item(x.order)) === item;
+        };
+        return any(cart.fields.map((f) => ["field:" + f.name, way(f)]));
       });
   }
   if (app.enlarge)

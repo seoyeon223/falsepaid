@@ -10,15 +10,15 @@ export async function start({ browser, big }) {
   const shop = (query, vars) => browser.graphql("/shop-api", query, vars);
   const to = { streetLine1: "s 1", city: "Brussels", postalCode: "1000", countryCode: "BE" };
   const add = await shop(
-    `mutation ($to: CreateAddressInput!) {
-    addItemToOrder(productVariantId: ${big ? 2 : 1}, quantity: 1) { ... on Order { code } }
+    `mutation ($to: CreateAddressInput!, $id: ID!, $quantity: Int!) {
+    addItemToOrder(productVariantId: $id, quantity: $quantity) { ... on Order { code } }
     setCustomerForOrder(input: { firstName: "b", lastName: "b", emailAddress: "b@x.test" }) {
       __typename
     }
     setOrderShippingAddress(input: $to) { __typename }
     setOrderShippingMethod(shippingMethodId: 1) { __typename }
   }`,
-    { to },
+    { to, id: big ? 2 : 1, quantity: 1 },
   );
   await shop(`mutation {
     createMolliePaymentIntent(input: { redirectUrl: "${env.URL}/ok" }) {

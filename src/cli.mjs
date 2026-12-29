@@ -118,7 +118,9 @@ async function serve(o) {
 
 export function print(x, text) {
   if (x.id === "wait") return console.log(`         ${text.wait(x.took, x.settle)}`);
-  const note = x.note ? ` (${text[x.note] ?? x.note})` : "";
+  const field = x.note?.match(/^field:(.*)/s)?.[1];
+  const words = field ? text.field(field) : (text[x.note] ?? x.note);
+  const note = x.note ? ` (${words})` : "";
   console.log(`${text[x.result]}  ${text[x.id]}${note}`);
 }
 

@@ -17,9 +17,13 @@ export async function shop({ careful, provider, port = 0, secret = "whsec_demo" 
 
   async function buy(form) {
     const id = crypto.randomUUID();
-    const price = PRICES[form.get("item")];
+    const item = form.get("item");
+    const quantity = Number(form.get("quantity") ?? 1);
+    // Careless: 0.01 of a laptop is a cheap laptop
+    if (careful && !(Number.isInteger(quantity) && quantity > 0)) return { error: "quantity" };
+    const price = PRICES[item] * quantity;
     // Careless: the browser decides how much to pay, and in which currency
-    const amount = careful ? price : Number(form.get("amount") ?? price);
+    const amount = careful ? price : Number(form.get("amount") ?? PRICES[item]) * quantity;
     const currency = careful ? "usd" : (form.get("currency") ?? "usd");
     const session = await stripe("POST", "checkout/sessions", {
       mode: "payment",
@@ -28,9 +32,9 @@ export async function shop({ careful, provider, port = 0, secret = "whsec_demo" 
       "line_items[0][quantity]": 1,
       "line_items[0][price_data][currency]": currency,
       "line_items[0][price_data][unit_amount]": amount,
-      "line_items[0][price_data][product_data][name]": form.get("item"),
+      "line_items[0][price_data][product_data][name]": item,
     });
-    orders.set(id, { price, session: session.id, paid: false });
+    orders.set(id, { item, price, session: session.id, paid: false });
     return { id, pay: session.url };
   }
 
@@ -66,7 +70,10 @@ export async function shop({ careful, provider, port = 0, secret = "whsec_demo" 
     if (pathname === "/buy") answer = await buy(new URLSearchParams(raw));
     if (pathname === "/thanks") answer = await thanks(searchParams);
     if (pathname === "/webhook") answer = webhook(raw, q.headers["stripe-signature"] ?? "");
-    if (pathname.startsWith("/orders/")) answer = { paid: orders.get(pathname.slice(8)).paid };
+    if (pathname.startsWith("/orders/")) {
+      const { paid, item } = orders.get(pathname.slice(8));
+      answer = { paid, item };
+    }
     r.writeHead(answer ? 200 : 400, { "content-type": "application/json" });
     r.end(JSON.stringify(answer ?? {}));
   });

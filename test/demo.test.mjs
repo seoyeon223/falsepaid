@@ -31,6 +31,8 @@ test("finds the holes of the careless shop", async () => {
     "cheap-for-expensive": "open",
     "lower-amount": "open",
     "cheap-currency": "open",
+    quantity: "open",
+    "mixed-fields": "open",
     "normal-again": "ok",
   });
 });
@@ -40,7 +42,7 @@ test("reports no hole in the careful shop", async () => {
   assert.equal(r.normal, "ok");
   assert.equal(r["normal-again"], "ok");
   const rest = Object.entries(r).filter(([id]) => !id.startsWith("normal"));
-  assert.equal(rest.length, 10);
+  assert.equal(rest.length, 12);
   for (const [id, x] of rest) assert.equal(x, "blocked", id);
 });
 

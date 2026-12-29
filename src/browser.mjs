@@ -1,6 +1,6 @@
 // A small browser: it keeps cookies and sends forms with their hidden values and CSRF tokens.
 // It does not run scripts.
-import { assertLocal } from "./local.mjs";
+import { assertLocal, patiently } from "./local.mjs";
 const unesc = (s) =>
   s
     .replace(/&quot;/g, '"')
@@ -51,6 +51,7 @@ export class Browser {
     this.headers = headers;
     this.cookies = {};
     this.log = [];
+    this.sent = [];
   }
   // Change what the page sends: lower the amount to pay, or replace one value (replace: [from, to]).
   // Only the checks that need it turn this on
@@ -75,13 +76,30 @@ export class Browser {
   async send(method, url, { form, json, multipart, headers } = {}, hops = 0) {
     const u = new URL(url, this.url ?? this.base);
     await assertLocal(u);
+    const { edit } = this;
+    let more;
+    if (this.sent && hops === 0) {
+      const query = !(form || json || multipart) && u.search && Object.fromEntries(u.searchParams);
+      const path = u.pathname + (query ? "" : u.search);
+      const raw = { method, url: path, form, json, multipart, query };
+      this.sent.push(raw);
+      if (edit && !this.tampered && edit.fits(raw, this.sent)) {
+        this.tampered = true;
+        if (edit.change) {
+          const changed = edit.change(raw);
+          ({ form, json, multipart } = changed);
+          if (query) u.search = new URLSearchParams(changed.query);
+        }
+        more = edit.more?.(raw);
+      }
+    }
     const body = form ? new URLSearchParams(this.lower(form)) : json && this.lower(json);
     let data = json ? JSON.stringify(body) : body;
     if (multipart) {
       data = new FormData();
       for (const [k, v] of Object.entries(this.lower(multipart))) data.append(k, v);
     }
-    const r = await fetch(u, {
+    const r = await patiently(u, {
       method,
       redirect: "manual",
       headers: {
@@ -109,6 +127,7 @@ export class Browser {
     this.log.push({ method, url: u.href, status: r.status });
     if (process.env.FALSEPAID_DEBUG) console.log("   ", method, u.href.slice(0, 140), r.status);
     const to = r.headers.get("location");
+    if (more) await this.aside(more);
     if (this.onForm && /cgi-bin\/webscr/.test(text + to)) this.paypal(text, to);
     // Do not follow redirects that leave the app, such as to the payment page
     if (to && r.status < 400 && hops < 8 && !json) {
@@ -132,6 +151,13 @@ export class Browser {
     for (const f of forms(html)) if (webscr(f.action)) this.onForm(this.lower(f.data));
     if (webscr(to))
       this.onForm(this.lower(Object.fromEntries(new URL(to, this.base).searchParams)));
+  }
+  // One more request that the page itself would not send. The page does not notice it
+  async aside({ method, url, query, ...body }) {
+    const { url: at, sent } = this;
+    this.sent = undefined;
+    await this.send(method, query ? url + "?" + new URLSearchParams(query) : url, body);
+    Object.assign(this, { url: at, sent });
   }
   get(url) {
     return this.send("GET", url);
