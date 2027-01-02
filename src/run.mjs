@@ -14,9 +14,12 @@ const FORM = "application/x-www-form-urlencoded";
    item(order)                            what the customer gets, to compare it with what was paid
    value(order)                           only if the benefit is a number or a date, such as credits
    webhook, webhookSecret                 only if the app does not register its webhook by itself
-   webhookOnly                            true if the app has no payment page and only gets webhooks */
+   webhookOnly                            true if the app has no payment page and only gets webhooks
+   provider                               another payment company; see "Another payment company" in
+                                          the README */
 export async function run(app, provider, base, { report = () => {}, timeout = 60000 } = {}) {
   const pg = provider;
+  const co = app.provider;
   const out = [];
   const add = (id, result, note) => {
     out.push({ id, result, ...(note ? { note } : {}) });
@@ -70,10 +73,16 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
     seen().push({ log: [{ status: r.status }] });
     await r.text();
   };
+  // A message in the format of the company that the connection file describes
+  const deliver = ({ url, body, headers }) =>
+    post(new URL(url ?? app.webhook, base).href, JSON.stringify(body), "application/json", headers);
   // The genuine webhook. It comes only for a payment that was made
   async function notify(x, { times = 1, pending } = {}) {
     const many = (f) => Promise.all(Array.from({ length: times }, f));
-    if (x.p.ipn) {
+    if (x.p.custom) {
+      const m = co.webhook(x.p);
+      if (m) await many(() => deliver(m));
+    } else if (x.p.ipn) {
       const body = pg.ipn(x.ref, pending ? { status: "Pending" } : {});
       if (x.p.notify_url) await many(() => post(x.p.notify_url, body, FORM));
     } else if (x.p.resource === "payment" && x.p.webhookUrl)
@@ -87,6 +96,13 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
   async function back(x, y = x, browser = x.browser) {
     if (app.webhookOnly) return;
     const { p } = x;
+    // The webhook about payment y, changed so that it names order x
+    if (p.custom && x !== y) return deliver(co.swap(y.p, p));
+    if (p.custom) {
+      const to = co.back?.(p);
+      if (to) await browser.get(new URL(to, base).href);
+      return;
+    }
     if (app.finish) {
       const m = pg.db.get(y.ref);
       const payment = { ...m, status: "succeeded", payment_method: "pm_x" };
@@ -223,7 +239,22 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
       return x && complete(x);
     });
   }
-  if (hook() && !probe.p.ipn && !probe.p.toss && probe.p.resource !== "payment")
+  const { custom } = probe.p;
+  // Every kind of webhook that the company sends, made by someone who does not know the secret
+  if (custom && co.forge)
+    t("webhook-forged", () =>
+      any(
+        co.forge(probe.p).map(([note], i) => [
+          note,
+          async () => {
+            const x = await begin();
+            await deliver(co.forge(x.p)[i][1]);
+            return paid(x.order);
+          },
+        ]),
+      ),
+    );
+  if (hook() && !probe.p.ipn && !probe.p.toss && !custom && probe.p.resource !== "payment")
     for (const [label, s] of signed
       ? [
           ["unsigned", undefined],
@@ -241,12 +272,28 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
         return paid(x.order);
       });
   if (!app.webhookOnly) {
-    t("unpaid", async () => {
-      const x = await begin();
-      await back(x);
-      return paid(x.order);
-    });
-    if (!app.finish && !probe.p.ipn)
+    if (!custom || co.back)
+      t("unpaid", async () => {
+        const x = await begin();
+        await back(x);
+        return paid(x.order);
+      });
+    if (custom)
+      for (const [name, change] of [
+        ["cancelled", "cancel"],
+        ["declined", "decline"],
+        ["pending", "hold"],
+      ])
+        t(name, async () => {
+          const x = await begin();
+          pg[change](x.ref);
+          // Without a message about it, there is nothing to check
+          if (!co.webhook(x.p) && !co.back) return undefined;
+          await notify(x);
+          await back(x);
+          return paid(x.order);
+        });
+    if (!app.finish && !probe.p.ipn && !custom)
       t(
         "made-up",
         () => {
@@ -263,7 +310,7 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
         },
         { quiet: true },
       );
-    if (!probe.p.toss && !probe.p.purchase_units)
+    if (!probe.p.toss && !probe.p.purchase_units && !custom)
       t("cancelled", async () => {
         const x = await begin();
         const event = pg.cancel(x.ref);
@@ -283,7 +330,7 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
         await back(x);
         return paid(x.order);
       });
-    if (probe.p.mode !== "subscription" && !probe.p.toss)
+    if (probe.p.mode !== "subscription" && !probe.p.toss && !custom)
       t("pending", async () => {
         const x = await begin();
         pg.hold(x.ref);
@@ -291,47 +338,49 @@ export async function run(app, provider, base, { report = () => {}, timeout = 60
         await back(x);
         return paid(x.order);
       });
-    t("reuse", () =>
-      any([
-        [
-          "",
-          async () => {
-            const a = await begin();
-            if (!(await complete(a))) throw Error("first-not-paid");
-            return swap(await begin(), a);
-          },
-        ],
-        [
-          "other-order-first",
-          async () => {
-            const a = await begin();
-            const b = await begin();
-            pg.pay(a.ref);
-            return (await swap(b, a)) && complete(a);
-          },
-        ],
-        [
-          "same-moment",
-          // Timing decides, so three pairs try it
-          async () => {
-            const pair = async () => {
+    if (!custom || co.swap) {
+      t("reuse", () =>
+        any([
+          [
+            "",
+            async () => {
+              const a = await begin();
+              if (!(await complete(a))) throw Error("first-not-paid");
+              return swap(await begin(), a);
+            },
+          ],
+          [
+            "other-order-first",
+            async () => {
               const a = await begin();
               const b = await begin();
               pg.pay(a.ref);
-              await Promise.allSettled([back(b, a), back(a), notify(a), back(b, a, a.browser)]);
-              return (await paid(b.order)) && paid(a.order);
-            };
-            return any([1, 2, 3].map(() => ["", pair]));
-          },
-        ],
-      ]),
-    );
-    t("cheap-for-expensive", async () => {
-      const a = await begin();
-      const b = await begin({ big: true });
-      pg.pay(a.ref);
-      return swap(b, a);
-    });
+              return (await swap(b, a)) && complete(a);
+            },
+          ],
+          [
+            "same-moment",
+            // Timing decides, so three pairs try it
+            async () => {
+              const pair = async () => {
+                const a = await begin();
+                const b = await begin();
+                pg.pay(a.ref);
+                await Promise.allSettled([back(b, a), back(a), notify(a), back(b, a, a.browser)]);
+                return (await paid(b.order)) && paid(a.order);
+              };
+              return any([1, 2, 3].map(() => ["", pair]));
+            },
+          ],
+        ]),
+      );
+      t("cheap-for-expensive", async () => {
+        const a = await begin();
+        const b = await begin({ big: true });
+        pg.pay(a.ref);
+        return swap(b, a);
+      });
+    }
     t("lower-amount", async () => {
       const x = await tampered({ tamper: full });
       if (!x) return x;

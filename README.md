@@ -119,6 +119,31 @@ With Toss Payments, call `toss(orderId, amount, successUrl)` inside `start` wher
 
 [examples/apps](examples/apps) has working files for Ghost, WooCommerce, pretix, Odoo, Vendure, FOSSBilling, EverShop and YoungCart. Most are under 40 lines.
 
+### Another payment company
+
+If your app uses a company other than the four above, export `provider` from connect.mjs and describe it there. `webhook` is then the address in your app that receives the company's messages.
+
+```js
+export const webhook = "/webhooks/acme";
+export const provider = {
+  hosts: ["api.acme.test"],
+  // Answers your app's API calls. create() stores a payment, find() looks one up
+  api({ method, path, query, body, create, find }) {
+    if (method === "POST" && path === "/payments")
+      return [201, create({ id: crypto.randomUUID(), amount: body.amount, currency: "EUR", order: body.order })];
+    return [200, find(path.split("/").pop())];
+  },
+  // The genuine webhook about a payment. Its status is open, paid, pending, failed or canceled
+  webhook: (p) => ({ body: p, headers: { "x-signature": sign(p) } }),
+  // Webhooks that someone without the secret could send, one for each kind the company has
+  forge: (p) => [["no signature", { body: { ...p, status: "paid" } }]],
+};
+```
+
+`amount` is in cents; add `unit: 1` for a currency without them. Two functions are optional: `swap(other, p)` returns the webhook about a paid payment `other`, changed so that it names the order of `p`, and `back(p)` returns the address the customer comes back to. Without `swap`, the checks that use one payment for another order are left out.
+
+Pass the file to `docker` and `serve` as well, so that the certificate covers the company's hosts: `npx falsepaid docker connect.mjs --listen 127.0.0.9`.
+
 ### Running the checks
 
 ```
@@ -143,6 +168,8 @@ I ran it on releases from before and after a public fix:
 | TastyIgniter, Mollie | 4.3.0, found | 4.3.1, blocked | $5 payment completes a $99 order |
 | [ecommerce-template](https://github.com/MarcosCamara01/ecommerce-template), Stripe | before e6b364c, found | e6b364c, blocked | expensive product at the price of a cheap one |
 | EverShop, Stripe | 2.4.0, found | no fixed release yet | negative quantity lowers the total (CVE-2026-142305) |
+
+Three WooCommerce plugins from payment companies falsepaid doesn't know by itself (Paymob, Conekta and Rede Itaú) are in [examples/plugins](examples/plugins), with what went wrong in each and a script that repeats the runs.
 
 ## Known limits
 

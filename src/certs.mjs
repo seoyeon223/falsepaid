@@ -4,9 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { HOSTS } from "./provider.mjs";
 
-export function certs(dir) {
+export function certs(dir, names = HOSTS) {
   const f = (n) => path.join(dir, n);
-  const hosts = HOSTS.join("\n");
+  const hosts = names.join("\n");
   const old = fs.existsSync(f("hosts")) ? fs.readFileSync(f("hosts"), "utf8") : "";
   if (!fs.existsSync(f("server.pem")) || old !== hosts) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -16,7 +16,7 @@ export function certs(dir) {
       f("ca.cnf"),
       `[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=falsepaid local test CA\n` +
         `[v3]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n` +
-        `subjectKeyIdentifier=hash\nnameConstraints=critical,${HOSTS.map((h, i) => `permitted;DNS.${i}:${h}`).join(",")}\n`,
+        `subjectKeyIdentifier=hash\nnameConstraints=critical,${names.map((h, i) => `permitted;DNS.${i}:${h}`).join(",")}\n`,
     );
     run(
       "req",
@@ -44,7 +44,7 @@ export function certs(dir) {
     fs.writeFileSync(
       f("server.ext"),
       `basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n` +
-        `authorityKeyIdentifier=keyid\nsubjectAltName=${HOSTS.map((h) => "DNS:" + h).join(",")}\n`,
+        `authorityKeyIdentifier=keyid\nsubjectAltName=${names.map((h) => "DNS:" + h).join(",")}\n`,
     );
     run(
       "x509",
