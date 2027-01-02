@@ -8,8 +8,8 @@ import { run } from "../src/run.mjs";
 
 const later = (ms) => new Promise((k) => setTimeout(k, ms));
 
-async function check(make, connect) {
-  const provider = new FakeProvider();
+async function check(make, connect, company) {
+  const provider = new FakeProvider({ company });
   const { port } = await provider.listen(0, "127.0.0.1");
   const api = async (method, path, form) => {
     const body = form && new URLSearchParams(form);
@@ -17,7 +17,7 @@ async function check(make, connect) {
     return path.startsWith("/v1") ? r.json() : r.text();
   };
   const orders = new Map();
-  const shop = { api, orders, url: "" };
+  const shop = { api, orders, url: "", provider: `http://127.0.0.1:${port}` };
   const routes = make(shop);
   const server = http.createServer(async (q, r) => {
     const u = new URL(q.url, "http://x");
@@ -29,7 +29,7 @@ async function check(make, connect) {
   await new Promise((k) => server.listen(0, "127.0.0.1", k));
   shop.url = `http://127.0.0.1:${server.address().port}`;
   try {
-    const app = { paid: (id) => orders.get(id).paid, ...connect(orders) };
+    const app = { paid: (id) => orders.get(id).paid, ...connect(orders), provider: company };
     const list = await run(app, provider, shop.url, { timeout: 3000 });
     return Object.fromEntries(list.map((x) => [x.id, x.note ? `${x.result} ${x.note}` : x.result]));
   } finally {
@@ -339,3 +339,62 @@ for (const [way, connect] of Object.entries({
       for (const [k, x] of Object.entries(r))
         assert.equal(x, k === id ? "open " + note : k.startsWith("normal") ? "ok" : "blocked", k);
     });
+
+// A payment company that only the connection file knows. Its webhook carries a signature that does
+// not cover the order number
+const acme = {
+  hosts: ["127.0.0.1"],
+  api({ method, path, body, create, find }) {
+    if (method === "GET") return [200, find(path.slice(5))];
+    const id = "acme" + Math.random().toString(36).slice(2);
+    return [200, create({ id, amount: +body.amount, currency: "EUR", order: body.order })];
+  },
+  webhook: (p) => ({ body: { ...p, sign: "good" } }),
+  forge: (p) => [
+    ["no signature", { body: { ...p, status: "paid" } }],
+    ["wrong signature", { body: { ...p, status: "paid", sign: "bad" } }],
+  ],
+  swap: (other, p) => ({ body: { ...other, order: p.order, sign: "good" } }),
+};
+
+function acmeShop(bug) {
+  return ({ provider, orders }) => ({
+    "/buy": async (raw, q) => {
+      const order = orders.size + 1;
+      const body = JSON.stringify({ amount: q.get("price") * 100, order });
+      const p = await (await fetch(provider + "/pay", { method: "POST", body })).json();
+      orders.set(order, { payment: p.id, paid: false });
+      return JSON.stringify({ id: order });
+    },
+    "/hook": (raw) => {
+      const m = JSON.parse(raw);
+      const order = orders.get(m.order);
+      if (m.sign !== "good" && bug !== "unsigned") return;
+      if (m.status !== "paid" && bug !== "pending") return;
+      if (m.id !== order.payment && bug !== "swap") return;
+      order.paid = true;
+    },
+  });
+}
+
+const acmeApp = () => ({
+  webhook: "/hook",
+  start: async ({ browser, big }) =>
+    (await browser.json("GET", "/buy?price=" + (big ? 990 : 5))).id,
+});
+
+test("a payment company from the connection file", async () => {
+  const holes = async (bug) => {
+    const r = await check(acmeShop(bug), acmeApp, acme);
+    assert.equal(r.normal, "ok");
+    assert.equal(r["normal-again"], "ok");
+    return Object.keys(r).filter((id) => r[id].startsWith("open"));
+  };
+  const [none, unsigned, pending, swap] = await Promise.all(
+    [undefined, "unsigned", "pending", "swap"].map(holes),
+  );
+  assert.deepEqual(none, []);
+  assert.deepEqual(unsigned, ["webhook-forged"]);
+  assert.deepEqual(pending, ["cancelled", "declined", "pending"]);
+  assert.deepEqual(swap, ["reuse", "cheap-for-expensive"]);
+});

@@ -10,9 +10,11 @@ import { TEXT } from "./text.mjs";
 const HELP = `falsepaid: does your app mark orders as paid that nobody paid for?
 
   falsepaid demo                         try it on two small example shops
-  falsepaid docker                       print the docker options that point an app at the fake provider
-  falsepaid serve                        run the fake provider while you set the app up
+  falsepaid docker [file]                print the docker options that point an app at the fake provider
+  falsepaid serve [file]                 run the fake provider while you set the app up
   falsepaid check <file> --app <url>     run the checks through your connection file
+
+The file is needed for "docker" and "serve" only if it describes its own payment company.
 
 Options
   --listen <ip[:port]>   address of the fake provider over HTTPS (default 127.0.0.1:443)
@@ -50,8 +52,8 @@ export async function main(argv) {
   const text = TEXT[lang] ?? TEXT.en;
   try {
     if (p[0] === "demo") return await demo(text);
-    if (p[0] === "docker") return docker(o);
-    if (p[0] === "serve") return await serve(o);
+    if (p[0] === "docker") return docker(o, await load(p[1], o));
+    if (p[0] === "serve") return await serve(o, await load(p[1], o));
     if (p[0] === "check" && p[1] && !o.app)
       throw Error("--app is missing: the address of your app, such as http://127.0.0.1:3000");
     if (p[0] === "check" && p[1]) return await check(p[1], o, text);
@@ -73,11 +75,21 @@ function explain(e) {
   return process.env.FALSEPAID_DEBUG ? e.stack : String(e.message);
 }
 
-async function open(o) {
+// The connection file. It can describe a payment company that falsepaid does not know
+async function load(file, o) {
+  if (!file) return {};
+  if (!fs.existsSync(file)) throw Error(`${file} does not exist`);
+  if (o.env) process.env.FALSEPAID_ENV = path.resolve(o.env);
+  return import(pathToFileURL(path.resolve(file)));
+}
+
+const names = ({ provider }) => [...HOSTS, ...(provider?.hosts ?? [])];
+
+async function open(o, app) {
   const dir = o.dir ?? ".falsepaid";
-  const tls = o.http && !o.listen ? null : certs(dir);
+  const tls = o.http && !o.listen ? null : certs(dir, names(app));
   fs.mkdirSync(dir, { recursive: true });
-  const provider = new FakeProvider({ state: path.join(dir, "state.json") });
+  const provider = new FakeProvider({ state: path.join(dir, "state.json"), company: app.provider });
   const at = [];
   if (tls) {
     const [ip, port = "443"] = (o.listen ?? "127.0.0.1").split(":");
@@ -91,14 +103,14 @@ async function open(o) {
   return { provider, at };
 }
 
-function docker(o) {
-  const { ca, bundle } = certs(o.dir ?? ".falsepaid");
+function docker(o, app) {
+  const { ca, bundle } = certs(o.dir ?? ".falsepaid", names(app));
   const [ip] = (o.listen ?? "127.0.0.1").split(":");
   const inside = "/etc/ssl/certs/ca-certificates.crt";
   console.log(
     [
       "--network host",
-      ...HOSTS.map((h) => `--add-host ${h}:${ip}`),
+      ...names(app).map((h) => `--add-host ${h}:${ip}`),
       `-v ${path.resolve(bundle)}:${inside}:ro`,
       `-v ${path.resolve(ca)}:/falsepaid-ca.pem:ro`,
       "-e NODE_EXTRA_CA_CERTS=/falsepaid-ca.pem",
@@ -109,8 +121,8 @@ function docker(o) {
   return 0;
 }
 
-async function serve(o) {
-  const { provider, at } = await open(o);
+async function serve(o, app) {
+  const { provider, at } = await open(o, app);
   console.log(`fake provider: ${at.join(", ")}\nPress Ctrl+C when the app is set up.`);
   await new Promise((k) => ["SIGINT", "SIGTERM"].forEach((s) => process.once(s, k)));
   provider.save();
@@ -133,13 +145,11 @@ export function verdict(results) {
 
 async function check(file, o, text) {
   await assertLocal(o.app);
-  if (!fs.existsSync(file)) throw Error(`${file} does not exist`);
-  if (o.env) process.env.FALSEPAID_ENV = path.resolve(o.env);
   process.env.URL = o.app;
-  const { provider } = await open(o);
+  const app = await load(file, o);
+  const { provider } = await open(o, app);
   try {
     const { run } = await import("./run.mjs");
-    const app = await import(pathToFileURL(path.resolve(file)));
     const results = await run(app, provider, o.app, {
       report: (x) => print(x, text),
       timeout: Number(o.timeout ?? 60) * 1000,

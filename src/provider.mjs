@@ -67,8 +67,10 @@ const same = (body) => {
 };
 
 export class FakeProvider {
-  constructor({ state } = {}) {
+  // company: another payment company, described by the connection file (its "provider" export)
+  constructor({ state, company } = {}) {
     this.servers = [];
+    this.company = company;
     this.state = state;
     this.db = new Map();
     this.prices = {};
@@ -95,9 +97,12 @@ export class FakeProvider {
       try {
         const u = new URL(q.url, "https://x");
         const name = (q.headers.host || "").split(":")[0];
-        const host = HOSTS.includes(name) ? name : guess(u.pathname);
+        const own = this.company?.hosts.includes(name);
+        const host = own || HOSTS.includes(name) ? name : guess(u.pathname);
         const query = { q: u.searchParams.get("email"), expand: u.searchParams.getAll("expand[]") };
-        o = this.route(host, q.method, u.pathname, d, { ...q.headers, ...query });
+        o = own
+          ? this.ask(q.method, u, d)
+          : this.route(host, q.method, u.pathname, d, { ...q.headers, ...query });
       } catch (e) {
         o = [500, { error: { message: e.message } }];
       }
@@ -120,6 +125,21 @@ export class FakeProvider {
       s.closeAllConnections();
       s.close();
     }
+  }
+  // A request to the company of the connection file
+  ask(method, { pathname: path, searchParams }, text) {
+    let body = text;
+    try {
+      body = JSON.parse(text);
+    } catch {}
+    const create = (o) => {
+      const p = { custom: true, status: "open", ...o };
+      this.db.set(p.id, p);
+      return p;
+    };
+    const find = (id) => this.db.get(id);
+    const query = Object.fromEntries(searchParams);
+    return this.company.api({ method, path, query, body, create, find }) ?? [404, {}];
   }
   route(h, m, p, d, hd) {
     return h === "api.mollie.com"
@@ -508,7 +528,7 @@ export class FakeProvider {
   // A declined card: no money moved, but Stripe keeps a failed charge that the browser can see
   decline(id) {
     const o = this.db.get(id);
-    if (o.resource === "payment") return (o.status = "failed");
+    if (o.resource === "payment" || o.custom) return (o.status = "failed");
     if (o.object !== "payment_intent") return null;
     Object.assign(o, {
       status: "requires_payment_method",
@@ -519,7 +539,7 @@ export class FakeProvider {
   // The customer gave up. Returns the genuine webhook about that, if the provider sends one
   cancel(id) {
     const o = this.db.get(id);
-    if (o.resource === "payment") o.status = "canceled";
+    if (o.resource === "payment" || o.custom) o.status = "canceled";
     const session = o.object === "checkout.session";
     if (!session && o.object !== "payment_intent") return undefined;
     o.status = session ? "expired" : "canceled";
@@ -672,6 +692,7 @@ export class FakeProvider {
       (o) =>
         o.toss ||
         o.ipn ||
+        o.custom ||
         o.purchase_units ||
         o.resource === "payment" ||
         ["payment_intent", "checkout.session"].includes(o.object),
@@ -679,6 +700,7 @@ export class FakeProvider {
   }
   // The amount in every form that a page may send (99 and 9900)
   amounts(o) {
+    if (o.custom) return [o.amount / (o.unit ?? 100), o.amount];
     const minor = o.amount_total ?? (o.object === "payment_intent" ? o.amount : undefined);
     if (minor !== undefined) return [minor / 100, minor];
     const v = +(o.totalAmount ?? o.amount?.value ?? o.purchase_units?.[0].amount.value);

@@ -1,0 +1,25 @@
+{
+  "app": "http://shop",
+  "open": 1,
+  "blocked": 1,
+  "unknown": 0,
+  "results": [
+    {
+      "id": "normal",
+      "result": "ok"
+    },
+    {
+      "id": "webhook-forged",
+      "result": "open",
+      "note": "PIX update for an unpaid transaction"
+    },
+    {
+      "id": "quantity",
+      "result": "blocked"
+    },
+    {
+      "id": "normal-again",
+      "result": "ok"
+    }
+  ]
+}

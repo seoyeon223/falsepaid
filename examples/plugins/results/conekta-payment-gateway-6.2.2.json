@@ -1,0 +1,36 @@
+{
+  "app": "http://shop",
+  "open": 0,
+  "blocked": 5,
+  "unknown": 0,
+  "results": [
+    {
+      "id": "normal",
+      "result": "ok"
+    },
+    {
+      "id": "webhook-forged",
+      "result": "blocked"
+    },
+    {
+      "id": "cancelled",
+      "result": "blocked"
+    },
+    {
+      "id": "reuse",
+      "result": "blocked"
+    },
+    {
+      "id": "cheap-for-expensive",
+      "result": "blocked"
+    },
+    {
+      "id": "quantity",
+      "result": "blocked"
+    },
+    {
+      "id": "normal-again",
+      "result": "ok"
+    }
+  ]
+}
